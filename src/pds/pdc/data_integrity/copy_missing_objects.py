@@ -59,6 +59,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
+import json
 import logging
 import sqlite3
 import sys
@@ -220,8 +221,34 @@ def init_db(path: str) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
     conn.commit()
     return conn
+
+
+class StateConfigMismatchError(ValueError):
+    """The resume database was started for a different destination or storage class."""
+
+
+def bind_state_to_destination(conn: sqlite3.Connection, config: Dict[str, str]) -> None:
+    """Tie the resume database to where it copies to, and refuse to resume it with a different destination.
+
+    Rows are keyed only by source bucket and key, so a database reused with another destination bucket, prefix,
+    region or storage class would report objects as copied that were never copied to the requested place.  A
+    database that records no destination (one that predates this check) is taken to belong to *config*.
+
+    Raises:
+        StateConfigMismatchError: if the recorded destination differs from *config*.
+    """
+    wanted = json.dumps(config, sort_keys=True)
+    row = conn.execute("SELECT value FROM meta WHERE name='destination'").fetchone()
+    if row is None:
+        conn.execute("INSERT INTO meta (name, value) VALUES ('destination', ?)", (wanted,))
+        conn.commit()
+    elif row[0] != wanted:
+        raise StateConfigMismatchError(
+            f"The state DB was started for {row[0]}, not {wanted}. Use a different --state-db, or the original options."
+        )
 
 
 def _set_state(conn: sqlite3.Connection, lock: threading.Lock, bucket: str, key: str, state: str, error: str = "") -> None:
@@ -541,11 +568,27 @@ def main() -> int:
         args.multipart_threshold / 1024 / 1024,
         args.part_size / 1024 / 1024,
     )
-    log.info("State DB:            %s", args.state_db)
     if args.dry_run:
-        log.info("DRY RUN — no changes will be made.")
-
-    conn = init_db(args.state_db)
+        # A dry run must not leave state behind: a later real run would treat its objects as already done.
+        log.info("DRY RUN — no changes will be made, and no state is saved.")
+        conn = init_db(":memory:")
+    else:
+        log.info("State DB:            %s", args.state_db)
+        conn = init_db(args.state_db)
+        try:
+            bind_state_to_destination(
+                conn,
+                {
+                    "dest_bucket": args.dest_bucket,
+                    "dest_region": args.dest_region,
+                    "dest_prefix": args.dest_prefix,
+                    "storage_class": args.storage_class,
+                },
+            )
+        except StateConfigMismatchError as e:
+            log.error("%s", e)
+            conn.close()
+            return 1
     db_lock = threading.Lock()
 
     # Reset any mid-copy state from a previous crashed run so they get re-checked

@@ -173,7 +173,7 @@ Every OLD object has at least one matching content signature in NEW.
 
 Manifest generation uses the `list_objects_v2` paginator, which pages through arbitrarily large buckets automatically — there is no per-bucket size limit. Progress is printed to stderr every 1,000 objects.
 
-The comparison step loads both manifests into memory simultaneously. For very large buckets (tens of millions of objects), ensure the host has sufficient RAM.
+The comparison step streams both manifests and keeps an index of the NEW manifest in a temporary SQLite database on disk, so memory use stays small. For very large buckets (tens of millions of objects), ensure the temporary directory has enough free disk space.
 
 ### Resuming After a Failure
 

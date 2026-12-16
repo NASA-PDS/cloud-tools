@@ -454,7 +454,8 @@ def copy_one(s3, bucket: str, src_key: str, dst_key: str, size: int) -> tuple:
     ``status`` is ``copied`` or ``failed``.  An AWS error other than a missing source is returned in the
     second position instead, so the batch runner can treat repeated ones as an outage.
 
-    The copy is conditional (``IfNoneMatch="*"``), so S3 itself refuses to overwrite an object that is already at
+    No encryption is requested, so the bucket's default encryption applies to the copy, as it does to any new
+    object.  The copy is conditional (``IfNoneMatch="*"``), so S3 itself refuses to overwrite an object that is already at
     the destination.  Such an object is reported as ``copied`` and left alone; verification then accepts it only
     if it matches the source (as it does after an earlier, interrupted run) and fails it otherwise.
     """
@@ -467,7 +468,6 @@ def copy_one(s3, bucket: str, src_key: str, dst_key: str, size: int) -> tuple:
             CopySource={"Bucket": bucket, "Key": src_key},
             MetadataDirective="COPY",
             TaggingDirective="COPY",
-            ServerSideEncryption="AES256",
             ChecksumAlgorithm="CRC64NVME",
             IfNoneMatch="*",
         )

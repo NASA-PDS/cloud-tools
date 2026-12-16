@@ -10,8 +10,10 @@ from the top-level of a bucket into:
   cloudfront/access/w3c/portal-legacy/year=YYYY/month=MM/day=DD/<filename>
 
 The move is a copy followed by a delete — S3 has no native rename.  The script
-is idempotent: objects already at the destination are not re-copied, and objects
-that have already been deleted from the source are skipped.
+is idempotent: an object already at the destination is not re-copied, and if it
+is the same object as the source (an earlier run stopped before the delete) the
+source is deleted to finish the move.  A different object at the destination is
+left alone, and an object already in the destination layout is skipped.
 
 Usage
 -----
@@ -123,16 +125,41 @@ def _dest_key(dest_prefix: str, year: str, month: str, day: str, filename: str) 
     return f"{dest_prefix.rstrip('/')}/year={year}/month={month}/day={day}/{filename}"
 
 
-def _dest_exists(session: boto3.Session, bucket: str, key: str) -> bool:
-    """Return True if the object already exists at *key*."""
+def _destination_matches_source(session: boto3.Session, bucket: str, src_key: str, dst_key: str) -> Optional[bool]:
+    """Compare an existing destination with its source.
+
+    Returns None if nothing exists at *dst_key*, True if it is the same object as the source (same size and, where
+    both are single-part, the same ETag), and False if it is a different object.  A source that no longer exists
+    counts as a match when the destination exists: the move already finished.
+    """
     s3 = _s3_client(session)
     try:
-        s3.head_object(Bucket=bucket, Key=key)
-        return True
+        dst = s3.head_object(Bucket=bucket, Key=dst_key)
     except ClientError as e:
         if e.response["Error"]["Code"] in ("404", "NoSuchKey"):
-            return False
+            return None
         raise
+    try:
+        src = s3.head_object(Bucket=bucket, Key=src_key)
+    except ClientError as e:
+        if e.response["Error"]["Code"] in ("404", "NoSuchKey"):
+            return True
+        raise
+    if src["ContentLength"] != dst["ContentLength"]:
+        return False
+    src_etag, dst_etag = src.get("ETag", "").strip('"'), dst.get("ETag", "").strip('"')
+    if "-" in src_etag or "-" in dst_etag:
+        return True
+    return src_etag == dst_etag
+
+
+def _delete_source(session: boto3.Session, bucket: str, src_key: str, dry_run: bool) -> None:
+    """Delete a source whose copy already exists at the destination."""
+    if dry_run:
+        log.info("[DRY RUN] delete s3://%s/%s (already copied)", bucket, src_key)
+        return
+    _s3_client(session).delete_object(Bucket=bucket, Key=src_key)
+    log.debug("Deleted s3://%s/%s", bucket, src_key)
 
 
 def _move_object(
@@ -226,20 +253,37 @@ def main() -> int:
     # Move in parallel
     moved = 0
     skipped_exists = 0
+    skipped_in_place = 0
     errors = 0
     lock = threading.Lock()
 
     def _process(item: Tuple[str, str, str, str, str]) -> None:
-        nonlocal moved, skipped_exists, errors
+        nonlocal moved, skipped_exists, skipped_in_place, errors
         src_key, year, month, day, filename = item
         dst_key = _dest_key(args.dest_prefix, year, month, day, filename)
 
         try:
-            if not args.dry_run and not args.overwrite and _dest_exists(session, args.bucket, dst_key):
-                log.debug("Destination already exists, skipping: %s", dst_key)
+            if src_key == dst_key:
+                # Already organized (the listing includes the destination prefix): copying onto itself and
+                # then deleting the source would delete the object.
+                log.debug("Already in place, skipping: %s", src_key)
                 with lock:
-                    skipped_exists += 1
+                    skipped_in_place += 1
                 return
+
+            if not args.dry_run and not args.overwrite:
+                match = _destination_matches_source(session, args.bucket, src_key, dst_key)
+                if match is False:
+                    log.debug("A different object already exists at the destination, skipping: %s", dst_key)
+                    with lock:
+                        skipped_exists += 1
+                    return
+                if match is True:
+                    # An earlier run copied the object but stopped before deleting the source: finish the move.
+                    _delete_source(session, args.bucket, src_key, args.dry_run)
+                    with lock:
+                        moved += 1
+                    return
 
             _move_object(session, args.bucket, src_key, dst_key, args.dry_run)
 
@@ -258,7 +302,8 @@ def main() -> int:
 
     log.info("=== Summary ===")
     log.info("Moved:   %d", moved)
-    log.info("Skipped (destination already exists): %d", skipped_exists)
+    log.info("Skipped (a different object is at the destination): %d", skipped_exists)
+    log.info("Skipped (already in the destination layout): %d", skipped_in_place)
     log.info("Errors:  %d", errors)
 
     return 1 if errors else 0

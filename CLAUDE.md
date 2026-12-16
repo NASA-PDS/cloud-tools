@@ -23,7 +23,7 @@ pre-commit install -t commit-msg
 pytest                          # run all tests
 pytest tests/path/to/test.py    # run single test file
 ptw                             # watch mode
-tox -e py39                     # run tests via tox (parallel with coverage)
+tox -e py312                    # run tests via tox (parallel with coverage)
 ```
 
 ### Linting
