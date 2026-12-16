@@ -96,3 +96,13 @@ def test_an_s3cmd_md5_with_a_multipart_etag_is_confirmed_by_filename_and_size(tm
     )
     new = write_manifest(tmp_path / "new.csv", [row("other/k1", value="crc", etag="def")])
     assert run(tmp_path, monkeypatch, old, new) == 0
+
+
+def test_an_ambiguous_filename_and_size_match_is_not_confirmed(tmp_path, monkeypatch):
+    old = write_manifest(
+        tmp_path / "old.csv", [row("dir/k1", ctype="MD5", value="md5", etag="abc-3", algo="S3CMD-MD5")]
+    )
+    new = write_manifest(
+        tmp_path / "new.csv", [row("a/k1", value="crc1", etag="d1"), row("b/k1", value="crc2", etag="d2")]
+    )
+    assert run(tmp_path, monkeypatch, old, new) == 1

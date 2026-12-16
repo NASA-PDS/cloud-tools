@@ -102,3 +102,8 @@ def test_a_regenerated_manifest_with_a_changed_size_is_refused(tmp_path):
     manifest.write_text("bucket,key,size\nb,k1,11\n")
     with pytest.raises(cmo.ManifestConflictError):
         cmo.load_manifest(conn, [str(manifest)], None)
+
+
+def test_only_flat_log_keys_match():
+    assert rcl._LOG_RE.match("E1ABC.2026-05-01-03.deadbeef.gz")
+    assert rcl._LOG_RE.match("other/app/E1ABC.2026-05-01-03.deadbeef.gz") is None

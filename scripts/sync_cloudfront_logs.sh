@@ -72,6 +72,10 @@ echo "==> Syncing s3://${SRC_BUCKET}/${REMOTE_PREFIX}"
 echo "    -> s3://${DST_BUCKET}/${REMOTE_PREFIX}"
 echo "    scratch: ${SCRATCH_DIR}"
 
+if [ -d "$SCRATCH_DIR" ] && [ -n "$(ls -A "$SCRATCH_DIR")" ]; then
+    echo "ERROR: scratch directory ${SCRATCH_DIR} is not empty; remove it or pass a new --scratch-dir." >&2
+    exit 1
+fi
 mkdir -p "$SCRATCH_DIR"
 
 # ── download ──────────────────────────────────────────────────────────────────

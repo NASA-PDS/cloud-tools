@@ -132,6 +132,15 @@ def test_iter_copy_rows_skips_rows_that_do_not_copy(tmp_path):
     assert [r[2] for r in ex.iter_copy_rows(plan)] == ["MOVE", "RENAME", "GARBAGE", "SUPERSEDE"]
 
 
+def test_a_changed_plan_row_is_refused_when_the_state_already_holds_the_key(tmp_path):
+    first = write_plan(tmp_path / "a.csv", [("MOVE", "PDS4/A/f", "pds4/A/f", 1, "e")])
+    changed = write_plan(tmp_path / "b.csv", [("MOVE", "PDS4/A/f", "pds4/A/other", 1, "e")])
+    db = ex.ExecDb(":memory:")
+    db.load_plan(first)
+    with pytest.raises(MigrationStateError):
+        db.load_plan(changed)
+
+
 def test_state_loads_the_plan_once_and_tracks_progress(tmp_path):
     plan = write_plan(
         tmp_path / "plan.csv",

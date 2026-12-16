@@ -132,11 +132,33 @@ def open_or_create_db(db_path: str) -> Tuple[sqlite3.Connection, int]:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("CREATE TABLE IF NOT EXISTS processed_keys (key TEXT NOT NULL PRIMARY KEY)")
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
     conn.commit()
     count = 0
     if already_existed:
         count = conn.execute("SELECT COUNT(*) FROM processed_keys").fetchone()[0]
     return conn, count
+
+
+class StateSourceMismatchError(ValueError):
+    """The progress DB was started for a different bucket or prefix."""
+
+
+def bind_db_to_source(conn: sqlite3.Connection, bucket: str, prefix: str) -> None:
+    """Record the bucket and prefix in the progress DB, or refuse a DB that was started for another source.
+
+    Raises:
+        StateSourceMismatchError: if the DB already names a different bucket or prefix.
+    """
+    for name, value in (("bucket", bucket), ("prefix", prefix or "")):
+        row = conn.execute("SELECT value FROM meta WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            conn.execute("INSERT INTO meta (name, value) VALUES (?, ?)", (name, value))
+        elif row[0] != value:
+            raise StateSourceMismatchError(
+                f"The progress DB was started with {name} '{row[0]}', not '{value}'. Use a fresh --output path."
+            )
+    conn.commit()
 
 
 def seed_db_from_csv(conn: sqlite3.Connection, csv_path: str) -> int:
@@ -336,6 +358,12 @@ def main() -> int:
 
     db_path = args.output + ".db"
     resume_conn, existing_count = open_or_create_db(db_path)
+    try:
+        bind_db_to_source(resume_conn, args.bucket, args.prefix)
+    except StateSourceMismatchError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        resume_conn.close()
+        return 1
 
     write_header = True
     mode = "w"

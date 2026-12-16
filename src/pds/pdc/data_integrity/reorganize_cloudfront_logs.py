@@ -57,7 +57,7 @@ _BOTO_CONFIG = Config(retries={"max_attempts": 10, "mode": "standard"})
 # Matches: <dist-id>.<YYYY>-<MM>-<DD>-<HH>.<unique>.gz
 # Captures year, month, day from the date portion of the key.
 _LOG_RE = re.compile(
-    r"^(?:.+/)?(?P<filename>[^/]+\.(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})-\d{2}\.[0-9a-f]+\.gz)$"
+    r"^(?P<filename>[^/]+\.(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})-\d{2}\.[0-9a-f]+\.gz)$"
 )
 
 _thread_local = threading.local()
@@ -260,7 +260,9 @@ def main() -> int:
     log.info("Listing objects...")
     for obj in _list_objects(session, args.bucket, args.source_prefix):
         key = obj["Key"]
-        m = _LOG_RE.match(key)
+        # Only files directly under the source prefix are flat CloudFront logs; deeper keys belong to
+        # something else and are never moved.
+        m = _LOG_RE.match(key[len(args.source_prefix) :] if key.startswith(args.source_prefix) else key)
         if not m:
             skipped_no_match += 1
             log.debug("Skipping (no match): %s", key)

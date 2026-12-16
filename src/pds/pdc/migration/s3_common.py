@@ -172,7 +172,10 @@ def run_batches(
             after = keys[-1]
             good: List[tuple] = []
             outage = None
-            for result in pool.map(work, keys):
+            futures = [pool.submit(work, key) for key in keys]
+            unread: List[concurrent.futures.Future] = []
+            for position, future in enumerate(futures):
+                result = future.result()
                 if isinstance(result[1], AWS_ERRORS):
                     failures += 1
                     consecutive += 1
@@ -180,10 +183,17 @@ def run_batches(
                         log.warning("%s failed for %s: %s", what, result[0], result[1])
                     if consecutive >= MAX_CONSECUTIVE_FAILURES:
                         outage = result
+                        unread = futures[position + 1 :]
                         break
                 else:
                     consecutive = 0
                     good.append(result)
+            # No task may still be running when the next batch rebuilds the state the tasks read.
+            for later in unread:
+                if not later.cancel():
+                    late = later.result()
+                    if not isinstance(late[1], AWS_ERRORS):
+                        good.append(late)
             save(good)
             if outage is not None:
                 wait_for_recovery(lambda key=outage[0]: work(key), outage[1])

@@ -25,3 +25,15 @@ def test_processed_keys_are_committed_only_after_the_manifest_rows_are_on_disk(t
 
 def test_a_dry_run_restore_is_ready_immediately_so_the_poll_loop_does_not_wait():
     assert cmo._submit_restore(None, "bucket", "key", "Standard", 1, dry_run=True) == "ready"
+
+
+def test_the_progress_db_is_bound_to_its_bucket_and_prefix(tmp_path):
+    conn, _ = bm.open_or_create_db(str(tmp_path / "m.csv.db"))
+    bm.bind_db_to_source(conn, "bucket-a", "p/")
+    bm.bind_db_to_source(conn, "bucket-a", "p/")
+    for bucket, prefix in (("bucket-b", "p/"), ("bucket-a", "q/")):
+        try:
+            bm.bind_db_to_source(conn, bucket, prefix)
+        except bm.StateSourceMismatchError:
+            continue
+        raise AssertionError("a different source was accepted")

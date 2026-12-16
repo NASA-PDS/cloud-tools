@@ -619,6 +619,16 @@ def test_db_finds_a_kept_duplicate_by_content_within_the_family():
     assert db.find_kept_duplicate(7, "abc-2", ["MAVEN42"]) is None  # multipart ETags are never trusted
 
 
+def test_a_kept_duplicate_with_a_conflicting_checksum_is_not_a_duplicate():
+    db = PlanDb(":memory:")
+    kept = make("PDS4/MAVEN42/ngims_bundle/x.csv", size=7, etag="abc", crc="kept")
+    db.insert_objects([kept])
+    db.save_heads([(kept.key, None, None, "kept", True)])
+    garbage = make("PDS4/MAVEN13/ngims_bundleD13/x.csv", size=7, etag="abc", crc="other")
+    assert db.find_kept_duplicate(7, "abc", ["MAVEN42"]) == kept.key
+    assert db.find_kept_duplicate(7, "abc", ["MAVEN42"], garbage=garbage) is None
+
+
 def test_an_etag_not_confirmed_as_a_content_hash_does_not_make_objects_identical():
     a = make("PDS4/MAVEN/f", etag="same", etag_ok=False)
     b = make("PDS4/MAVEN11/f", etag="same", etag_ok=False)

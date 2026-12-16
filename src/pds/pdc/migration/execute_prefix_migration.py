@@ -228,6 +228,22 @@ class ExecDb:
 
         def flush() -> None:
             with self._lock:
+                for start in range(0, len(rows), 500):
+                    chunk = rows[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    existing = {
+                        r[0]: r[1:]
+                        for r in self._conn.execute(
+                            f"SELECT src_key, dst_key, action, size, etag FROM copies WHERE src_key IN ({marks})",
+                            [r[0] for r in chunk],
+                        )
+                    }
+                    for row in chunk:
+                        if row[0] in existing and tuple(existing[row[0]]) != tuple(row[1:]):
+                            raise MigrationStateError(
+                                f"The state file already holds a different plan row for {row[0]}; "
+                                "use a new --state file for this plan."
+                            )
                 self._conn.executemany(
                     "INSERT OR IGNORE INTO copies (src_key, dst_key, action, size, etag) VALUES (?, ?, ?, ?, ?)", rows
                 )

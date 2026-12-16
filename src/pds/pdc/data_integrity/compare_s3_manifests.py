@@ -71,8 +71,12 @@ Output files:
           ``CHECKSUM_VERIFIED`` — native (size, checksum_type, checksum_value) match;
                                   content integrity cryptographically confirmed
           ``ETAG_VERIFIED``     — S3CMD-MD5 value matched against destination ETag;
-                                  valid for single-part uploads where ETag == content MD5
-          ``SIZE_CONFIRMED``    — multipart-ETag object matched by exact filename + byte-count;
+                                  valid for single-part uploads where ETag == content MD5;
+                                  the manifest does not record encryption, so this tier assumes
+                                  the NEW objects are unencrypted or SSE-S3 (an SSE-KMS or SSE-C
+                                  object has an opaque ETag that is not a content MD5)
+          ``SIZE_CONFIRMED``    — multipart-ETag object matched by exact filename + byte-count,
+                                  and only when exactly one NEW object has that filename + size;
                                   presence confirmed, content not cryptographically verified;
                                   used when checksum comparison is impossible due to multipart
                                   ETag instability or missing S3CMD-MD5 metadata in NEW
@@ -440,7 +444,7 @@ def main() -> int:
                             (filename, size_val),
                         )
                         size_hit = cur.fetchone()
-                    if size_hit:
+                    if size_hit and size_hit[0] == 1:
                         old_covered += 1
                         size_only_count += 1
                         _, hit_new_bucket, hit_new_key = size_hit
@@ -519,7 +523,7 @@ def main() -> int:
                                 (filename, size_val),
                             )
                             size_hit = cur.fetchone()
-                        if size_hit:
+                        if size_hit and size_hit[0] == 1:
                             old_covered += 1
                             size_only_count += 1
                             _, hit_new_bucket, hit_new_key = size_hit

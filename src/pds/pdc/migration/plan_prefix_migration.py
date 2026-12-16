@@ -756,20 +756,32 @@ class PlanDb:
         ).fetchone()
         return row is not None
 
-    def find_kept_duplicate(self, size: int, etag: str, tops: List[str]) -> Optional[str]:
+    def find_kept_duplicate(
+        self, size: int, etag: str, tops: List[str], garbage: Optional[SourceObject] = None
+    ) -> Optional[str]:
         """Return the key of a MERGE object under *tops* with this size and HEAD-confirmed single-part ETag, if any.
 
-        The caller must have confirmed that the object that *etag* belongs to is a content MD5 as well.
+        The caller must have confirmed that the object that *etag* belongs to is a content MD5 as well.  When
+        *garbage* is given, a candidate also has to pass :func:`same_content` against it, so a conflicting
+        CRC64NVME or s3cmd md5 rules the candidate out.
         """
         if not etag or "-" in etag:
             return None
         marks = ",".join("?" for _ in tops)
-        row = self._conn.execute(
-            f"SELECT key FROM objects WHERE category = ? AND size = ? AND etag = ? AND etag_ok = 1 "
-            f"AND top IN ({marks}) LIMIT 1",
+        cur = self._conn.execute(
+            f"SELECT key, top, rel, size, etag, last_modified, mtime, md5, crc64nvme, etag_ok FROM objects "
+            f"WHERE category = ? AND size = ? AND etag = ? AND etag_ok = 1 AND top IN ({marks})",
             (MERGE, size, etag, *tops),
-        ).fetchone()
-        return row[0] if row else None
+        )
+        for key, top, rel, row_size, row_etag, modified, mtime, md5, crc, etag_ok in cur:
+            if garbage is None:
+                return key
+            candidate = SourceObject(
+                key, top, rel, row_size, row_etag, modified, classify_prefix(top).order, mtime, md5, crc, bool(etag_ok)
+            )
+            if same_content(garbage, candidate):
+                return key
+        return None
 
     def iter_non_merge(self) -> Iterator[Tuple[SourceObject, str, str]]:
         """Yield ``(object, category, dst)`` for JUNK and GARBAGE objects."""
@@ -1129,7 +1141,9 @@ def write_plan(db: PlanDb, args: argparse.Namespace, by_family: Dict[str, List[s
                 continue
             duplicate = None
             if category == GARBAGE and obj.etag_ok:
-                duplicate = db.find_kept_duplicate(obj.size, obj.etag, by_family[classify_prefix(obj.top).family])
+                duplicate = db.find_kept_duplicate(
+                    obj.size, obj.etag, by_family[classify_prefix(obj.top).family], garbage=obj
+                )
             write([plan_non_merge(obj, category, dst, duplicate)])
 
         for dst, members in db.iter_merge_groups():
