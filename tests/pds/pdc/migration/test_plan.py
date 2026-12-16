@@ -569,6 +569,14 @@ def test_db_head_batches_resume_after_a_key():
     assert db.next_head_batch("PDS4/MAVEN12/f", 10) == ["PDS4/MAVEN13/f"]
 
 
+def test_non_merge_objects_carry_their_stored_hashes():
+    db = PlanDb(":memory:")
+    db.insert_objects([make("PDS4/MAVEN11/.DS_Store")])
+    db.save_heads([("PDS4/MAVEN11/.DS_Store", 5, "md5v", "crcv", True)])
+    (obj, _, _), = list(db.iter_non_merge())
+    assert (obj.mtime, obj.md5, obj.crc64nvme, obj.etag_ok) == (5, "md5v", "crcv", True)
+
+
 def test_db_streams_groups_and_non_merge_objects():
     db = PlanDb(":memory:")
     db.insert_objects(

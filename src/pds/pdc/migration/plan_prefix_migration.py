@@ -786,11 +786,14 @@ class PlanDb:
     def iter_non_merge(self) -> Iterator[Tuple[SourceObject, str, str]]:
         """Yield ``(object, category, dst)`` for JUNK and GARBAGE objects."""
         cur = self._conn.execute(
-            "SELECT key, top, rel, size, etag, last_modified, category, dst, etag_ok FROM objects WHERE category != ?",
+            "SELECT key, top, rel, size, etag, last_modified, category, dst, etag_ok, mtime, md5, crc64nvme "
+            "FROM objects WHERE category != ?",
             (MERGE,),
         )
-        for key, top, rel, size, etag, modified, category, dst, etag_ok in cur:
-            obj = SourceObject(key, top, rel, size, etag, modified, classify_prefix(top).order, etag_ok=bool(etag_ok))
+        for key, top, rel, size, etag, modified, category, dst, etag_ok, mtime, md5, crc in cur:
+            obj = SourceObject(
+                key, top, rel, size, etag, modified, classify_prefix(top).order, mtime, md5, crc, bool(etag_ok)
+            )
             yield obj, category, dst
 
     def iter_merge_groups(self) -> Iterator[Tuple[str, List[SourceObject]]]:
