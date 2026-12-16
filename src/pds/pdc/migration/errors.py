@@ -15,3 +15,7 @@ class MigrationStateError(MigrationPlanError):
 
 class PlanCollisionError(MigrationPlanError):
     """Raised when two different source objects would be written to the same destination key."""
+
+
+class LabelUnreadError(MigrationPlanError):
+    """Raised when the PDS4 label that decides an object's version could not be read."""

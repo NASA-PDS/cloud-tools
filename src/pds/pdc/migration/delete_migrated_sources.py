@@ -10,13 +10,17 @@ with where its content is kept, so a restore stays possible after that window.
 What is deleted:
 
   * The source of every MOVE, RENAME, SUPERSEDE and GARBAGE row, once its copy is verified and the destination
-    listing still shows it with the planned size and ETag.
+    listing still shows it with the size and ETag that were verified.
   * The source of a DROP row, only if the object that keeps its content has a verified copy and a fresh
     comparison of size, ETag and CRC64NVME between the two agrees.
   * JUNK files (``.DS_Store``, ``._*``, ``.*.swp``), which are not copied.
 
+Just before a source is deleted it is HEAD-ed, and it is deleted only if its size and ETag are still the ones in
+the plan.  A key that was overwritten after planning is never deleted, because its new content was not copied.
+
 It refuses to start unless every copy in the plan is verified (use ``--allow-partial`` to delete only the
-verified ones), and it refuses a plan that differs from the one the state file was started with.
+verified ones), and it refuses a plan that differs from the one the state file was started with or a bucket
+other than the one the state file was started for.
 
 You must choose a mode:
 
@@ -61,10 +65,14 @@ from botocore.exceptions import ClientError
 
 from pds.pdc.migration.errors import MigrationPlanError
 from pds.pdc.migration.errors import MigrationStateError
+from pds.pdc.migration.execute_prefix_migration import bind_state_to_bucket
 from pds.pdc.migration.execute_prefix_migration import ExecDb
 from pds.pdc.migration.execute_prefix_migration import file_sha256
+from pds.pdc.migration.execute_prefix_migration import SOURCE_CHANGED
 from pds.pdc.migration.execute_prefix_migration import SOURCE_DELETED
 from pds.pdc.migration.execute_prefix_migration import VERIFIED
+from pds.pdc.migration.s3_common import etag_is_content_md5
+from pds.pdc.migration.s3_common import list_object_pages
 from pds.pdc.migration.s3_common import resumable
 from pds.pdc.migration.s3_common import s3_client
 
@@ -84,16 +92,15 @@ KEY_ERROR_DELAY_SECONDS = 2
 def content_matches(a: dict, b: dict) -> Optional[str]:
     """Compare two HeadObject responses for identical content; return the first problem, or None if they match.
 
-    Size must match, and the single-part ETags and the CRC64NVME checksums that both objects have must match,
-    with at least one of those two comparable.  Metadata and content type are deliberately ignored: two
-    objects with the same bytes can differ there.
+    Size must match, and the ETags (only where both are content MD5s: single-part and not SSE-KMS or SSE-C)
+    and the CRC64NVME checksums that both objects have must match, with at least one of those two comparable.
+    Metadata and content type are deliberately ignored: two objects with the same bytes can differ there.
     """
     if a["ContentLength"] != b["ContentLength"]:
         return "size_mismatch"
-    etag_a, etag_b = a.get("ETag", "").strip('"'), b.get("ETag", "").strip('"')
     compared = False
-    if "-" not in etag_a and "-" not in etag_b:
-        if etag_a != etag_b:
+    if etag_is_content_md5(a) and etag_is_content_md5(b):
+        if a["ETag"].strip('"') != b["ETag"].strip('"'):
             return "etag_mismatch"
         compared = True
     if a.get("ChecksumCRC64NVME") and b.get("ChecksumCRC64NVME"):
@@ -103,14 +110,30 @@ def content_matches(a: dict, b: dict) -> Optional[str]:
     return None if compared else "no_comparable_hash"
 
 
+def source_problem(s3, bucket: str, key: str, size: int, etag: str) -> Optional[str]:
+    """Check that *key* is still the object the plan describes; return the problem, or None if it is.
+
+    Returns ``source_missing`` if the key no longer exists, ``source_changed_since_plan`` if its size or ETag
+    differ from the plan.
+    """
+    try:
+        head = s3.head_object(Bucket=bucket, Key=key)
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+            return "source_missing"
+        raise
+    if head["ContentLength"] != size or head.get("ETag", "").strip('"') != etag:
+        return "source_changed_since_plan"
+    return None
+
+
 def list_destinations(session: boto3.Session, bucket: str, roots: List[str], db: ExecDb) -> int:
     """Record every object under the destination roots (key, size, ETag) so copies can be checked in bulk."""
     s3 = s3_client(session)
     db.clear_listing()
     total = 0
     for root in roots:
-        pages = resumable(lambda r=root: s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=r))
-        for page in pages:
+        for page in list_object_pages(s3, bucket, root):
             items = [(o["Key"], o["Size"], o["ETag"].strip('"')) for o in page.get("Contents", [])]
             db.store_listing(items)
             total += len(items)
@@ -150,6 +173,39 @@ def _record(writer: csv.writer, fh: TextIO, rows: List[Tuple[str, str, str, int,
     fh.flush()
 
 
+def _unchanged_sources(
+    session: boto3.Session,
+    bucket: str,
+    pool: concurrent.futures.Executor,
+    rows: List[tuple],
+    db: ExecDb,
+    copies: bool,
+) -> List[tuple]:
+    """Return the rows whose source is still the object the plan describes; set the others aside.
+
+    Each source is HEAD-ed just before it is deleted.  A source that no longer exists is recorded as gone, and one
+    whose size or ETag differs from the plan (it was overwritten after planning, so its new content was never
+    copied) is flagged and never deleted.  *rows* are ``(src_key, ..., size, etag)`` with size and etag last.
+    """
+
+    def check(row: tuple) -> Optional[str]:
+        return resumable(lambda: source_problem(s3_client(session), bucket, row[0], row[-2], row[-1]))
+
+    problems = list(pool.map(check, rows))
+    keep = [r for r, p in zip(rows, problems) if p is None]
+    gone = [r[0] for r, p in zip(rows, problems) if p == "source_missing"]
+    changed = [(r[0], p) for r, p in zip(rows, problems) if p not in (None, "source_missing")]
+    if copies:
+        db.mark_sources_deleted(gone)
+        db.set_states([(SOURCE_CHANGED, note, key) for key, note in changed])
+    else:
+        db.set_removal_states([(REMOVED, None, key) for key in gone])
+        db.set_removal_states([("skipped", note, key) for key, note in changed])
+    if changed:
+        log.warning("%d sources changed since the plan and were NOT deleted, for example %s", len(changed), changed[0][0])
+    return keep
+
+
 def delete_copied_sources(
     session: boto3.Session,
     bucket: str,
@@ -170,10 +226,13 @@ def delete_copied_sources(
             want = DELETE_BATCH * workers if limit is None else min(DELETE_BATCH * workers, limit - deleted)
             if want <= 0:
                 return deleted
-            rows = db.next_deletable_copies(after, want)
-            if not rows:
+            candidates = db.next_deletable_copies(after, want)
+            if not candidates:
                 return deleted
-            after = rows[-1][0]
+            after = candidates[-1][0]
+            rows = _unchanged_sources(session, bucket, pool, candidates, db, copies=True)
+            if not rows:
+                continue
             chunks = [rows[i : i + DELETE_BATCH] for i in range(0, len(rows), DELETE_BATCH)]
             _record(writer, fh, [(src, "COPIED", dst, size, etag) for src, dst, size, etag in rows])
             outcomes = pool.map(lambda chunk: delete_resumably(session, bucket, [c[0] for c in chunk]), chunks)
@@ -219,6 +278,8 @@ def delete_duplicates(
             if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
                 return row, None, "missing"
             raise
+        if mine["ContentLength"] != size or mine.get("ETag", "").strip('"') != etag:
+            return row, None, "source_changed_since_plan"
         problem = content_matches(mine, theirs)
         return row, (dst if problem is None else None), problem or ""
 
@@ -250,23 +311,37 @@ def delete_duplicates(
 
 
 def delete_junk(
-    session: boto3.Session, bucket: str, db: ExecDb, writer: csv.writer, fh: TextIO, limit: Optional[int] = None
+    session: boto3.Session,
+    bucket: str,
+    db: ExecDb,
+    writer: csv.writer,
+    fh: TextIO,
+    limit: Optional[int] = None,
+    workers: int = 16,
 ) -> int:
-    """Delete the JUNK files named in the plan.  Returns the count.  Stops after *limit* deletions if given."""
+    """Delete the JUNK files named in the plan, if still as planned.  Returns the count.
+
+    A junk key whose size or ETag no longer matches the plan (something else was written there) is skipped.
+    Stops after *limit* deletions if given.
+    """
     deleted = 0
-    while True:
-        want = DELETE_BATCH if limit is None else min(DELETE_BATCH, limit - deleted)
-        if want <= 0:
-            return deleted
-        rows = db.next_removals("JUNK", "", want)
-        if not rows:
-            return deleted
-        _record(writer, fh, [(src, "JUNK", "", size, etag) for src, _, size, etag in rows])
-        failed = set(delete_resumably(session, bucket, [r[0] for r in rows]))
-        db.set_removal_states([(REMOVED, None, r[0]) for r in rows if r[0] not in failed])
-        deleted += len(rows) - len(failed)
-        if failed:
-            raise MigrationStateError(f"{len(failed)} deletes were refused, for example {sorted(failed)[0]}")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            want = DELETE_BATCH if limit is None else min(DELETE_BATCH, limit - deleted)
+            if want <= 0:
+                return deleted
+            candidates = db.next_removals("JUNK", "", want)
+            if not candidates:
+                return deleted
+            rows = _unchanged_sources(session, bucket, pool, candidates, db, copies=False)
+            if not rows:
+                continue
+            _record(writer, fh, [(src, "JUNK", "", size, etag) for src, _, size, etag in rows])
+            failed = set(delete_resumably(session, bucket, [r[0] for r in rows]))
+            db.set_removal_states([(REMOVED, None, r[0]) for r in rows if r[0] not in failed])
+            deleted += len(rows) - len(failed)
+            if failed:
+                raise MigrationStateError(f"{len(failed)} deletes were refused, for example {sorted(failed)[0]}")
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -336,6 +411,7 @@ def main() -> int:
             raise MigrationStateError(f"{state_path} has no plan loaded; run pdc-execute-prefix-migration first.")
         if stored != file_sha256(args.plan):
             raise MigrationStateError("The plan file differs from the one this state file was started with.")
+        bind_state_to_bucket(db, args.bucket)
         if db.meta("removals_loaded") is None:
             log.info("Loading the DROP and JUNK rows of the plan")
             db.load_removals(args.plan)
@@ -348,8 +424,8 @@ def main() -> int:
 
         if headline["unverified"] and not args.allow_partial:
             raise MigrationStateError(
-                f"{headline['unverified']} copies are not verified yet. Finish pdc-execute-prefix-migration, "
-                f"or use --allow-partial to delete only the verified ones."
+                f"{headline['unverified']} copies are not verified yet, or their source changed since the plan. "
+                f"Finish pdc-execute-prefix-migration, or use --allow-partial to delete only the verified ones."
             )
         if args.dry_run:
             log.info("DRY RUN: nothing was deleted.")
@@ -368,7 +444,7 @@ def main() -> int:
             dropped, skipped = delete_duplicates(session, args.bucket, db, writer, fh, args.workers, budget)
             budget = None if budget is None else budget - dropped
             log.info("Deleting junk files")
-            junk = delete_junk(session, args.bucket, db, writer, fh, budget)
+            junk = delete_junk(session, args.bucket, db, writer, fh, budget, args.workers)
         log.info("=== Deleted: %d copied sources, %d duplicates (%d skipped), %d junk ===", copied, dropped, skipped, junk)
         if skipped:
             log.warning("%d duplicates were NOT deleted because their kept copy could not be confirmed.", skipped)

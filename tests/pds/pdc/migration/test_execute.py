@@ -56,6 +56,8 @@ class FakeS3:
         source = kwargs["CopySource"]["Key"]
         if source not in self.objects:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "CopyObject")
+        if kwargs.get("IfNoneMatch") == "*" and kwargs["Key"] in self.objects:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "CopyObject")
         self.objects[kwargs["Key"]] = dict(self.objects[source])
 
     def head_object(self, Bucket, Key, ChecksumMode):
@@ -89,6 +91,7 @@ def test_compare_heads_accepts_an_identical_copy():
     [
         (obj(), obj(), 11, "e1", "source_changed_since_plan"),
         (obj(), obj(), 10, "other", "source_changed_since_plan"),
+        (obj(etag="m-3"), obj(etag="m-3"), 10, "m-4", "source_changed_since_plan"),  # multipart source replaced
         (obj(), obj(size=9), 10, "e1", "size_mismatch"),
         (obj(), obj(etag="e2"), 10, "e1", "etag_mismatch"),
         (obj(), obj(crc="c2"), 10, "e1", "crc64nvme_mismatch"),
@@ -104,6 +107,14 @@ def test_compare_heads_reports_the_first_problem(src, dst, size, etag, problem):
 def test_compare_heads_can_rely_on_the_checksum_when_the_etag_is_multipart():
     src, dst = obj(etag="m-3"), obj(etag="m-5")
     assert ex.compare_heads(src, dst, 10, "m-3") is None
+
+
+def test_compare_heads_does_not_compare_etags_of_kms_encrypted_objects():
+    src = {**obj(), "ServerSideEncryption": "aws:kms"}
+    assert ex.compare_heads(src, obj(etag="e2"), 10, "e1") is None  # CRC64NVME agrees, the ETags are not comparable
+    assert ex.compare_heads({**src, "ChecksumCRC64NVME": None}, obj(etag="e2", crc=None), 10, "e1") == (
+        "no_comparable_hash"
+    )
 
 
 def test_iter_copy_rows_skips_rows_that_do_not_copy(tmp_path):
@@ -150,7 +161,16 @@ def test_copy_one_copies_with_metadata_and_checksum_kept():
     assert call["CopySource"] == {"Bucket": "bkt", "Key": "PDS4/A/f"}
     assert call["MetadataDirective"] == "COPY"
     assert call["ChecksumAlgorithm"] == "CRC64NVME"
+    assert call["IfNoneMatch"] == "*"  # S3 refuses to overwrite an existing destination
     assert "PDS4/A/f" in s3.objects  # the source is untouched
+
+
+def test_copy_one_never_overwrites_an_existing_destination():
+    s3 = FakeS3({"PDS4/A/f": obj(), "pds4/A/f": obj(etag="unrelated")})
+    assert ex.copy_one(s3, "bkt", "PDS4/A/f", "pds4/A/f", 10) == ("PDS4/A/f", "copied", "destination_already_existed")
+    assert s3.objects["pds4/A/f"]["ETag"] == '"unrelated"'
+    # Verification then decides whether what is there is really the copy.
+    assert ex.verify_one(s3, "bkt", "PDS4/A/f", "pds4/A/f", 10, "e1")[2] == "etag_mismatch"
 
 
 def test_copy_one_reports_a_missing_source():
@@ -172,7 +192,7 @@ def test_copy_one_hands_other_aws_errors_to_the_batch_runner():
 
 def test_verify_one():
     s3 = FakeS3({"PDS4/A/f": obj(), "pds4/A/f": obj()})
-    assert ex.verify_one(s3, "bkt", "PDS4/A/f", "pds4/A/f", 10, "e1") == ("PDS4/A/f", "verified", "")
+    assert ex.verify_one(s3, "bkt", "PDS4/A/f", "pds4/A/f", 10, "e1") == ("PDS4/A/f", "verified", "e1")  # dst ETag
     s3.objects["pds4/A/f"] = obj(etag="changed")
     assert ex.verify_one(s3, "bkt", "PDS4/A/f", "pds4/A/f", 10, "e1") == ("PDS4/A/f", "failed", "etag_mismatch")
     del s3.objects["pds4/A/f"]
@@ -208,6 +228,8 @@ def test_copy_then_verify_end_to_end(tmp_path, monkeypatch):
     s3.objects["pds4/A/g_v1.0"] = obj(crc="corrupted")
     ex.run_verify_phase(None, "bkt", db, workers=2)
     assert db.counts() == {ex.VERIFIED: (1, 10), ex.VERIFY_FAILED: (1, 10)}
+    assert db.seen_at_destination("pds4/A/f", 10, db.kept_copy("PDS4/A/f")[2]) is False  # not listed yet
+    assert db.kept_copy("PDS4/A/f")[2] == "e1"  # the destination ETag recorded at verification
     assert db.failures() == [("PDS4/A/g", ex.VERIFY_FAILED, "crc64nvme_mismatch")]
     assert sorted(s3.objects) == sorted(["PDS4/A/f", "PDS4/A/g", "PDS4/A/h", "pds4/A/f", "pds4/A/g_v1.0"])
 

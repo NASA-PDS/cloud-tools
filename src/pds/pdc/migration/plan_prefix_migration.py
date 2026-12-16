@@ -13,7 +13,9 @@ that says, for every source object, what a later step would do with it:
   GARBAGE     copy to potential-garbage/<top>/<rel> for review: the garbage directories, and older versions
               that are in-place updates of a newer one
   JUNK        .DS_Store, ._* and .*.swp files: delete the source, do not copy
-  REVIEW      colliding objects whose ``mtime`` is missing; left untouched and written to the review CSV
+  REVIEW      colliding objects whose ``mtime`` is missing, whose label could not be read, or whose
+              ``pds4/superseded/`` key is already used by another object; left untouched and written to the
+              review CSV
 
 Older versions with different content are classified by the PDS4 ``<version_id>`` in the object's label: the
 object itself for ``.xml``; the same-named ``.xml`` for a data file; otherwise a label in the same directory
@@ -23,8 +25,10 @@ file was most likely removed or overwritten (SUPERSEDE, so a copy is kept).
 
 The newest version of a colliding key is chosen by the newest ``mtime`` stored in the ``s3cmd-attrs`` user
 metadata (``--winner-rule mtime``, the default) or by the highest prefix number (``--winner-rule
-prefix-number``, which needs no HEADs).  S3 LastModified is never used.  Two objects count as identical only
-when sizes match and every hash agrees: the ETag of a single-part object, an s3cmd md5 or a CRC64NVME checksum.
+prefix-number``, which needs no HEADs for ranking).  S3 LastModified is never used.  Two objects count as
+identical only when sizes match and every hash agrees: the ETag of a single-part object that a HEAD showed is
+unencrypted or SSE-S3 (the ETag of an SSE-KMS or SSE-C object is not a content hash), an s3cmd md5 or a
+CRC64NVME checksum.  An object whose ETag cannot be trusted is never dropped on the strength of its ETag.
 
 Efficiency and resuming
 -----------------------
@@ -34,9 +38,14 @@ command:
 
   * Listing is split into many small sub-prefixes that are listed in parallel.  Each page of results and the
     position within its sub-prefix are saved together, so a half-listed sub-prefix continues where it stopped.
-  * Only objects that share a destination key need a HEAD for ``mtime``, and groups whose objects are all
-    identical single-part objects need none.  HEADs run in bounded batches and are saved per batch.
+  * Only objects that share a destination key (and garbage objects that may duplicate a kept one) are HEAD-ed:
+    to confirm that a single-part ETag is a content hash and, with the mtime rule, to read ``mtime``.  Groups
+    whose objects are all HEAD-confirmed identical single-part objects need no ``mtime``.  HEADs run in bounded
+    batches and are saved per batch.
   * Many consecutive failures stop the run cleanly instead of burning through requests.
+  * The working database records its bucket and is refused for any other bucket.  Rerunning with the same
+    database reuses its listing and HEAD results, so start a fresh one (a new ``--output`` or ``--db``) to plan
+    from the current state of the bucket.
 
 Usage
 -----
@@ -49,7 +58,7 @@ Optional
 --------
   --all                  Plan every prefix under PDS4/ (instead of --family)
   --exclude-family NAME  Leave a family out of an --all run (repeatable), for example one already migrated
-  --winner-rule RULE     mtime | prefix-number (default: mtime)
+  --winner-rule RULE     mtime | prefix-number (default: mtime; prefix-number needs no HEADs for ranking)
   --output FILE          Plan CSV to write (default: migration_plan.csv)
   --review-output FILE   CSV of objects held out for review (default: <output>_review.csv)
   --db FILE              SQLite working state (default: <output>.db)
@@ -88,9 +97,12 @@ import boto3
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
 
+from pds.pdc.migration.errors import LabelUnreadError
 from pds.pdc.migration.errors import MigrationPlanError
+from pds.pdc.migration.errors import MigrationStateError
 from pds.pdc.migration.s3_common import AWS_ERRORS
 from pds.pdc.migration.s3_common import BATCH_SIZE
+from pds.pdc.migration.s3_common import etag_is_content_md5
 from pds.pdc.migration.s3_common import resumable
 from pds.pdc.migration.s3_common import run_batches
 from pds.pdc.migration.s3_common import s3_client
@@ -142,6 +154,7 @@ CREATE TABLE IF NOT EXISTS objects (
 );
 CREATE INDEX IF NOT EXISTS objects_dst ON objects (dst);
 CREATE INDEX IF NOT EXISTS objects_content ON objects (size, etag);
+CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS listed_units (unit TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS unit_progress (unit TEXT PRIMARY KEY, last_key TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS label_versions (
@@ -172,6 +185,8 @@ class SourceObject:
     mtime: Optional[int] = None
     md5: Optional[str] = None
     crc64nvme: Optional[str] = None
+    # True once a HEAD showed the ETag is a content MD5 (single-part, not SSE-KMS or SSE-C).
+    etag_ok: bool = False
 
 
 @dataclass
@@ -264,11 +279,12 @@ def apply_head(obj: SourceObject, head: dict) -> None:
 def _hash_value(obj: SourceObject, kind: str) -> Optional[str]:
     """Return one content hash of *obj*, or None when that kind is unavailable.
 
-    The ETag is the content MD5 only for single-part, SSE-S3 objects, so a multipart ETag
-    (``<hex>-<parts>``) is not a usable hash.
+    The ETag is the content MD5 only for single-part objects that are unencrypted or SSE-S3, so a multipart ETag
+    (``<hex>-<parts>``) is not a usable hash, and neither is the ETag of an object that was not HEAD-ed to
+    confirm its encryption (SSE-KMS and SSE-C ETags are not content hashes).
     """
     if kind == "etag":
-        return obj.etag if obj.etag and "-" not in obj.etag else None
+        return obj.etag if obj.etag and "-" not in obj.etag and obj.etag_ok else None
     return getattr(obj, kind)
 
 
@@ -276,7 +292,8 @@ def same_content(a: SourceObject, b: SourceObject) -> bool:
     """Return True only when two objects are provably byte-identical.
 
     Sizes must match, at least one hash kind must be present on both, and every hash kind present on
-    both must agree.  Hash kinds are the single-part ETag, the s3cmd md5 and the CRC64NVME checksum.
+    both must agree.  Hash kinds are the HEAD-confirmed single-part ETag, the s3cmd md5 and the CRC64NVME
+    checksum.
     """
     if a.size != b.size:
         return False
@@ -322,6 +339,20 @@ def _row(
         reference_key=ref,
         version_id=version,
     )
+
+
+def _supersede_row(
+    membership: Membership, obj: SourceObject, reason: str, ref: str, version: str, taken: Callable[[str], bool]
+) -> PlanRow:
+    """Return the SUPERSEDE row for an older version, or a REVIEW row if its ``pds4/superseded/`` key is in use.
+
+    Another source prefix (for example one literally named ``superseded``) can map onto the same key; copying
+    to it would overwrite one of the two objects, so the older version is held out instead.
+    """
+    dst = superseded_key(obj.top, obj.rel)
+    if taken(dst):
+        return _row(REVIEW, membership, obj, "", "superseded_destination_taken", ref, version)
+    return _row(SUPERSEDE, membership, obj, dst, reason, ref, version)
 
 
 def plan_non_merge(obj: SourceObject, category: str, dst: str, kept_duplicate: Optional[str] = None) -> PlanRow:
@@ -398,10 +429,14 @@ def resolve_group(
 
     versions: Dict[str, str] = {}
     if kept_losers:
-        for o in [winner, *kept_losers]:
-            found = version_of(o)
-            if found is not None:
-                versions[o.key] = found
+        try:
+            for o in [winner, *kept_losers]:
+                found = version_of(o)
+                if found is not None:
+                    versions[o.key] = found
+        except LabelUnreadError:
+            # A label that could not be read says nothing about versions; do not guess from it.
+            return [_row(REVIEW, classify_prefix(m.top), m, "", "label_unread") for m in members]
         if winner.key in versions:
             rows[0] = _row(MOVE, win_membership, winner, win_dst, reason, version=versions[winner.key])
     seen_versions = {versions[winner.key]} if winner.key in versions else set()
@@ -414,8 +449,7 @@ def resolve_group(
             rows.append(_row(DROP, classify_prefix(copy.top), copy, "", "identical_to_older_kept", obj.key))
         if version is None:
             # No label (or no version_id in it): most likely removed or overwritten.  Keep a copy.
-            dst = superseded_key(obj.top, obj.rel)
-            rows.append(_row(SUPERSEDE, membership, obj, dst, "no_label_version_id", winner.key))
+            rows.append(_supersede_row(membership, obj, "no_label_version_id", winner.key, "", taken))
             continue
         if version in seen_versions:
             dst = garbage_key(obj.top, obj.rel)
@@ -427,8 +461,7 @@ def resolve_group(
             used.add(renamed)
             rows.append(_row(RENAME, membership, obj, renamed, "older_version_renamed", winner.key, version))
         else:
-            dst = superseded_key(obj.top, obj.rel)
-            rows.append(_row(SUPERSEDE, membership, obj, dst, "rename_unavailable", winner.key, version))
+            rows.append(_supersede_row(membership, obj, "rename_unavailable", winner.key, version, taken))
     return rows
 
 
@@ -463,11 +496,34 @@ class PlanDb:
         if "needs_head" not in columns:
             self._conn.execute("ALTER TABLE objects ADD COLUMN needs_head INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
+        if "etag_ok" not in columns:
+            self._conn.execute("ALTER TABLE objects ADD COLUMN etag_ok INTEGER NOT NULL DEFAULT 0")
+            self._conn.execute("ALTER TABLE objects ADD COLUMN check_etag INTEGER NOT NULL DEFAULT 0")
+            # Earlier HEAD results did not record whether the ETag is a content hash; HEAD those objects again.
+            self._conn.execute("UPDATE objects SET head_done = 0")
+            self._conn.commit()
         label_columns = {r[1] for r in self._conn.execute("PRAGMA table_info(label_versions)")}
         if "want_files" not in label_columns:
             self._conn.execute("ALTER TABLE label_versions ADD COLUMN want_files INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
         self._lock = threading.Lock()
+
+    def meta(self, name: str) -> Optional[str]:
+        """Return a stored metadata value, or None."""
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM meta WHERE name = ?", (name,)).fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, name: str, value: str) -> None:
+        """Store a metadata value."""
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO meta (name, value) VALUES (?, ?)", (name, value))
+            self._conn.commit()
+
+    def has_objects(self) -> bool:
+        """Return True if any listed object is stored."""
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM objects LIMIT 1").fetchone() is not None
 
     def insert_objects(self, objs: List[SourceObject], unit: Optional[str] = None) -> None:
         """Insert listed objects, ignoring any already present (keeps HEAD results on resume).
@@ -509,44 +565,74 @@ class PlanDb:
         with self._lock:
             return {r[0] for r in self._conn.execute("SELECT unit FROM listed_units")}
 
+    def mark_check_etag(self) -> int:
+        """Flag the objects whose ETag may be used to call two objects identical; return how many need a HEAD.
+
+        A single-part ETag is a content hash only for unencrypted and SSE-S3 objects, which only a HEAD shows.
+        The ETag is used for objects that share a destination key and for garbage objects that may duplicate a
+        kept object, so those (single-part ones) are HEAD-ed.
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE objects SET check_etag = 1 WHERE check_etag = 0 AND INSTR(etag, '-') = 0 AND ("
+                "(category = ?1 AND dst IN (SELECT dst FROM objects WHERE category = ?1 GROUP BY dst HAVING COUNT(*) > 1))"
+                " OR (category = ?2 AND EXISTS (SELECT 1 FROM objects m WHERE m.category = ?1 "
+                "AND m.size = objects.size AND m.etag = objects.etag))"
+                " OR (category = ?1 AND EXISTS (SELECT 1 FROM objects g WHERE g.category = ?2 "
+                "AND g.size = objects.size AND g.etag = objects.etag)))",
+                (MERGE, GARBAGE),
+            )
+            self._conn.commit()
+        return self.pending_head_count("check_etag")
+
     def mark_needs_head(self) -> int:
         """Flag the objects whose ``mtime`` is needed and return how many still need a HEAD.
 
         An object needs one when it shares a destination key with another object, unless every object in
-        that group is the same single-part content (then nothing has to be ranked: all but one are dropped).
+        that group is the same HEAD-confirmed single-part content (then nothing has to be ranked: all but one
+        are dropped).
         """
         with self._lock:
             self._conn.execute(
                 "UPDATE objects SET needs_head = 1 WHERE category = ? AND needs_head = 0 AND dst IN ("
                 "SELECT dst FROM objects WHERE category = ? GROUP BY dst HAVING COUNT(*) > 1 AND NOT ("
-                "MIN(size) = MAX(size) AND MIN(etag) = MAX(etag) AND INSTR(MIN(etag), '-') = 0))",
+                "MIN(size) = MAX(size) AND MIN(etag) = MAX(etag) AND INSTR(MIN(etag), '-') = 0 "
+                "AND MIN(etag_ok) = 1))",
                 (MERGE, MERGE),
             )
             self._conn.commit()
-        return self.pending_head_count()
+        return self.pending_head_count("needs_head")
 
-    def pending_head_count(self) -> int:
-        """Return the number of flagged objects that have not been HEAD-ed yet."""
+    def pending_head_count(self, flag: str = "needs_head") -> int:
+        """Return the number of objects flagged by *flag* (``needs_head`` or ``check_etag``) not yet HEAD-ed."""
+        column = self._head_flag(flag)
         with self._lock:
             return self._conn.execute(
-                "SELECT COUNT(*) FROM objects WHERE needs_head = 1 AND head_done = 0"
+                f"SELECT COUNT(*) FROM objects WHERE {column} = 1 AND head_done = 0"
             ).fetchone()[0]
 
-    def next_head_batch(self, after_key: str, limit: int) -> List[str]:
-        """Return up to *limit* keys that still need a HEAD, in key order, starting after *after_key*."""
+    def next_head_batch(self, after_key: str, limit: int, flag: str = "needs_head") -> List[str]:
+        """Return up to *limit* keys flagged by *flag* that still need a HEAD, in key order, after *after_key*."""
+        column = self._head_flag(flag)
         with self._lock:
             cur = self._conn.execute(
-                "SELECT key FROM objects WHERE needs_head = 1 AND head_done = 0 AND key > ? ORDER BY key LIMIT ?",
+                f"SELECT key FROM objects WHERE {column} = 1 AND head_done = 0 AND key > ? ORDER BY key LIMIT ?",
                 (after_key, limit),
             )
             return [r[0] for r in cur]
 
-    def save_heads(self, results: List[Tuple[str, Optional[int], Optional[str], Optional[str]]]) -> None:
-        """Store HEAD results as ``(key, mtime, md5, crc64nvme)``."""
+    @staticmethod
+    def _head_flag(flag: str) -> str:
+        if flag not in ("needs_head", "check_etag"):
+            raise ValueError(f"Unknown HEAD flag: {flag}")
+        return flag
+
+    def save_heads(self, results: List[tuple]) -> None:
+        """Store HEAD results as ``(key, mtime, md5, crc64nvme, etag_ok)``; ``etag_ok`` defaults to False."""
         with self._lock:
             self._conn.executemany(
-                "UPDATE objects SET mtime = ?, md5 = ?, crc64nvme = ?, head_done = 1 WHERE key = ?",
-                [(m, md5, crc, key) for key, m, md5, crc in results],
+                "UPDATE objects SET mtime = ?, md5 = ?, crc64nvme = ?, etag_ok = ?, head_done = 1 WHERE key = ?",
+                [(m, md5, crc, int(bool(rest[0])) if rest else 0, key) for key, m, md5, crc, *rest in results],
             )
             self._conn.commit()
 
@@ -652,6 +738,17 @@ class PlanDb:
         row = self._conn.execute("SELECT version_id FROM label_versions WHERE label_key = ?", (label_key,)).fetchone()
         return row[0] if row else None
 
+    def label_state(self, label_key: str) -> Optional[Tuple[bool, Optional[str]]]:
+        """Return ``(read, version_id)`` for a label, or None if it was never queued.
+
+        ``read`` is False while the label has not been read successfully; ``version_id`` is None when the
+        label was read but has no ``version_id``.  The two cases must not be confused.
+        """
+        row = self._conn.execute(
+            "SELECT done, version_id FROM label_versions WHERE label_key = ?", (label_key,)
+        ).fetchone()
+        return (bool(row[0]), row[1]) if row else None
+
     def dst_exists(self, dst: str) -> bool:
         """Return True if a MERGE object already maps to *dst*."""
         row = self._conn.execute(
@@ -660,12 +757,16 @@ class PlanDb:
         return row is not None
 
     def find_kept_duplicate(self, size: int, etag: str, tops: List[str]) -> Optional[str]:
-        """Return the key of a MERGE object under *tops* with this size and single-part ETag, if any."""
+        """Return the key of a MERGE object under *tops* with this size and HEAD-confirmed single-part ETag, if any.
+
+        The caller must have confirmed that the object that *etag* belongs to is a content MD5 as well.
+        """
         if not etag or "-" in etag:
             return None
         marks = ",".join("?" for _ in tops)
         row = self._conn.execute(
-            f"SELECT key FROM objects WHERE category = ? AND size = ? AND etag = ? AND top IN ({marks}) LIMIT 1",
+            f"SELECT key FROM objects WHERE category = ? AND size = ? AND etag = ? AND etag_ok = 1 "
+            f"AND top IN ({marks}) LIMIT 1",
             (MERGE, size, etag, *tops),
         ).fetchone()
         return row[0] if row else None
@@ -673,23 +774,26 @@ class PlanDb:
     def iter_non_merge(self) -> Iterator[Tuple[SourceObject, str, str]]:
         """Yield ``(object, category, dst)`` for JUNK and GARBAGE objects."""
         cur = self._conn.execute(
-            "SELECT key, top, rel, size, etag, last_modified, category, dst FROM objects WHERE category != ?",
+            "SELECT key, top, rel, size, etag, last_modified, category, dst, etag_ok FROM objects WHERE category != ?",
             (MERGE,),
         )
-        for key, top, rel, size, etag, modified, category, dst in cur:
-            yield SourceObject(key, top, rel, size, etag, modified, classify_prefix(top).order), category, dst
+        for key, top, rel, size, etag, modified, category, dst, etag_ok in cur:
+            obj = SourceObject(key, top, rel, size, etag, modified, classify_prefix(top).order, etag_ok=bool(etag_ok))
+            yield obj, category, dst
 
     def iter_merge_groups(self) -> Iterator[Tuple[str, List[SourceObject]]]:
         """Yield ``(dst, members)`` for every destination key, one group in memory at a time."""
         cur = self._conn.execute(
-            "SELECT dst, key, top, rel, size, etag, last_modified, mtime, md5, crc64nvme FROM objects "
+            "SELECT dst, key, top, rel, size, etag, last_modified, mtime, md5, crc64nvme, etag_ok FROM objects "
             "WHERE category = ? ORDER BY dst",
             (MERGE,),
         )
         for dst, rows in itertools.groupby(cur, key=lambda r: r[0]):
             members = [
-                SourceObject(key, top, rel, size, etag, modified, classify_prefix(top).order, mtime, md5, crc)
-                for _, key, top, rel, size, etag, modified, mtime, md5, crc in rows
+                SourceObject(
+                    key, top, rel, size, etag, modified, classify_prefix(top).order, mtime, md5, crc, bool(etag_ok)
+                )
+                for _, key, top, rel, size, etag, modified, mtime, md5, crc, etag_ok in rows
             ]
             yield dst, members
 
@@ -804,6 +908,28 @@ def list_family(
                 log.info("  [%d/%d] listed %s (%d objects)", n, len(units), unit, count)
 
 
+def bind_db_to_bucket(db: PlanDb, bucket: str) -> None:
+    """Tie the working database to the bucket it lists, and refuse to resume it against another bucket.
+
+    The database keeps the listing and every HEAD and label result, so resuming it against a different bucket
+    would plan that bucket from another bucket's objects.  A database made before this check records no bucket;
+    it is taken to belong to *bucket*.
+
+    Raises:
+        MigrationStateError: if the database was started for a different bucket.
+    """
+    stored = db.meta("bucket")
+    if stored is None:
+        if db.has_objects():
+            log.warning("This working database does not record its bucket; taking it to belong to %s", bucket)
+        db.set_meta("bucket", bucket)
+    elif stored != bucket:
+        raise MigrationStateError(
+            f"This working database was started for bucket {stored}, not {bucket}. Use the matching bucket, or a "
+            f"different --db (or --output) to start fresh."
+        )
+
+
 def find_label(obj: SourceObject, db: PlanDb) -> Optional[str]:
     """Return the key of the label describing *obj*, or None.
 
@@ -844,21 +970,22 @@ def collect_label_keys(db: PlanDb) -> int:
     return db.pending_label_count()
 
 
-def head_collisions(session: boto3.Session, bucket: str, db: PlanDb, workers: int) -> None:
-    """HEAD the objects whose ``mtime`` is needed, in bounded batches, saving results after each batch."""
-    pending = db.pending_head_count()
+def head_flagged(session: boto3.Session, bucket: str, db: PlanDb, workers: int, flag: str, why: str) -> None:
+    """HEAD the objects flagged by *flag*, in bounded batches, saving results after each batch."""
+    pending = db.pending_head_count(flag)
     if not pending:
         return
-    log.info("  HEAD-ing %d objects that share a destination key and need an mtime", pending)
+    log.info("  HEAD-ing %d objects %s", pending, why)
 
     def head_one(key: str):
         try:
             head = s3_client(session).head_object(Bucket=bucket, Key=key, ChecksumMode="ENABLED")
         except AWS_ERRORS as e:
             return key, e
-        return (key, *extract_head(head))
+        return (key, *extract_head(head), etag_is_content_md5(head))
 
-    run_batches(workers, db.next_head_batch, head_one, db.save_heads, pending, "HEAD")
+    run_batches(workers, lambda after, limit: db.next_head_batch(after, limit, flag), head_one, db.save_heads,
+                pending, "HEAD")
 
 
 def fetch_versions(session: boto3.Session, bucket: str, db: PlanDb, workers: int) -> None:
@@ -976,7 +1103,12 @@ def write_plan(db: PlanDb, args: argparse.Namespace, by_family: Dict[str, List[s
 
     def version_of(obj: SourceObject) -> Optional[str]:
         label = find_label(obj, db)
-        return db.label_version(label) if label else None
+        if not label:
+            return None
+        state = db.label_state(label)
+        if state is None or not state[0]:
+            raise LabelUnreadError(f"The label {label} was not read")
+        return state[1]
 
     with open(args.output, "w", newline="") as plan_fh, open(review_path, "w", newline="") as review_fh:
         plan_csv = csv.DictWriter(plan_fh, fieldnames=names)
@@ -996,7 +1128,7 @@ def write_plan(db: PlanDb, args: argparse.Namespace, by_family: Dict[str, List[s
             if obj.top not in wanted_tops:
                 continue
             duplicate = None
-            if category == GARBAGE:
+            if category == GARBAGE and obj.etag_ok:
                 duplicate = db.find_kept_duplicate(obj.size, obj.etag, by_family[classify_prefix(obj.top).family])
             write([plan_non_merge(obj, category, dst, duplicate)])
 
@@ -1066,6 +1198,7 @@ def main() -> int:
         if not wanted:
             raise MigrationPlanError("No families are left to plan after --exclude-family.")
 
+        bind_db_to_bucket(db, args.bucket)
         log.info("READ-ONLY plan against s3://%s/%s  (winner rule: %s)", args.bucket, SOURCE_ROOT, args.winner_rule)
         for family in wanted:
             tops = sorted(by_family[family])
@@ -1074,10 +1207,14 @@ def main() -> int:
         if args.all and root_objects:
             db.insert_objects(root_objects)
 
+        db.mark_check_etag()
+        head_flagged(session, args.bucket, db, args.workers, "check_etag", "whose ETag may show two objects are identical")
+        if db.pending_head_count("check_etag"):
+            log.warning("Some objects could not be HEAD-ed; their ETags are not trusted, so they are kept, not dropped.")
         db.mark_needs_head()
         if args.winner_rule == WINNER_MTIME:
-            head_collisions(session, args.bucket, db, args.workers)
-            if db.pending_head_count():
+            head_flagged(session, args.bucket, db, args.workers, "needs_head", "that share a destination key and need an mtime")
+            if db.pending_head_count("needs_head"):
                 log.warning("Some colliding objects could not be HEAD-ed; they are held out for review.")
         log.info("  Finding the labels of objects whose content differs")
         collect_label_keys(db)

@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from typing import Callable
+from typing import Iterator
 from typing import List
 
 import boto3
@@ -35,6 +36,9 @@ THROTTLE_RETRIES = 8
 THROTTLE_BASE_DELAY_SECONDS = 5
 THROTTLE_MAX_DELAY_SECONDS = 120
 
+# With these encryption modes S3 does not make the ETag an MD5 of the object's bytes.
+OPAQUE_ETAG_ENCRYPTIONS = ("aws:kms", "aws:kms:dsse")
+
 _thread_local = threading.local()
 
 
@@ -43,6 +47,40 @@ def s3_client(session: boto3.Session):
     if not hasattr(_thread_local, "s3"):
         _thread_local.s3 = session.client("s3", config=BOTO_CONFIG)
     return _thread_local.s3
+
+
+def etag_is_content_md5(head: dict) -> bool:
+    """Return True if the ETag in a HeadObject response is the MD5 of the object's bytes.
+
+    That holds for single-part objects that are unencrypted or use SSE-S3.  A multipart ETag (``<hex>-<parts>``)
+    depends on the part boundaries, and the ETag of an SSE-KMS or SSE-C object is not a content hash at all, so
+    none of those can show that two objects have the same bytes.
+    """
+    etag = (head.get("ETag") or "").strip('"')
+    if not etag or "-" in etag:
+        return False
+    return not (head.get("SSECustomerAlgorithm") or head.get("ServerSideEncryption") in OPAQUE_ETAG_ENCRYPTIONS)
+
+
+def list_object_pages(s3, bucket: str, prefix: str) -> Iterator[dict]:
+    """Yield the ``ListObjectsV2`` pages under *prefix*, running every page request through ``resumable``.
+
+    Each request is retried or turned into a clean stop on its own, so a failure on a later page is handled
+    like one on the first.  (Failures raised while iterating a boto paginator would escape ``resumable``.)
+
+    Raises:
+        MigrationStoppedError: if a page request fails with an AWS or network error.
+    """
+    token = None
+    while True:
+        params = {"Bucket": bucket, "Prefix": prefix}
+        if token:
+            params["ContinuationToken"] = token
+        page = resumable(lambda p=params: s3.list_objects_v2(**p))
+        yield page
+        if not page.get("IsTruncated"):
+            return
+        token = page["NextContinuationToken"]
 
 
 def is_throttle(error: Exception) -> bool:

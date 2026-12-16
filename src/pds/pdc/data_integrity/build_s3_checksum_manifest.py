@@ -169,11 +169,20 @@ def key_is_processed(conn: sqlite3.Connection, key: str) -> bool:
     return conn.execute("SELECT 1 FROM processed_keys WHERE key = ?", (key,)).fetchone() is not None
 
 
-def mark_key_processed(conn: sqlite3.Connection, key: str, count: int) -> None:
-    """Insert a key into the progress DB; commit every 1000 rows."""
+def mark_key_processed(conn: sqlite3.Connection, key: str) -> None:
+    """Insert a key into the progress DB without committing.
+
+    The caller commits only after the manifest rows for these keys are durable on disk
+    (see ``checkpoint``), so the DB never records a key whose CSV row could still be lost.
+    """
     conn.execute("INSERT OR IGNORE INTO processed_keys VALUES (?)", (key,))
-    if count % 1_000 == 0:
-        conn.commit()
+
+
+def checkpoint(csv_file, conn: sqlite3.Connection) -> None:
+    """Make the manifest rows durable, then commit the processed keys that cover them."""
+    csv_file.flush()
+    os.fsync(csv_file.fileno())
+    conn.commit()
 
 
 def choose_checksum(resp: Dict) -> Tuple[str, str, str]:
@@ -391,11 +400,12 @@ def main() -> int:
                 row = fut.result()
                 writer.writerow(row)
                 count += 1
-                mark_key_processed(resume_conn, row[1], count)  # row[1] == key
+                mark_key_processed(resume_conn, row[1])  # row[1] == key
                 log_progress()
-                # Flush CSV periodically so the output stays recoverable on interruption.
-                if count % 10_000 == 0:
-                    f.flush()
+                # CSV rows reach disk before the DB commits their keys, so a crash can only
+                # re-process keys, never skip keys that are missing from the manifest.
+                if count % 1_000 == 0:
+                    checkpoint(f, resume_conn)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
                 pending: Dict[concurrent.futures.Future, None] = {}
@@ -450,7 +460,7 @@ def main() -> int:
                         if not fut.cancelled():
                             write_row(fut)
 
-            f.flush()
+            checkpoint(f, resume_conn)
 
         if interrupted:
             print(

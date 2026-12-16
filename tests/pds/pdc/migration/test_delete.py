@@ -7,6 +7,8 @@ from botocore.exceptions import ClientError
 
 from pds.pdc.migration import delete_migrated_sources as dm
 from pds.pdc.migration import execute_prefix_migration as ex
+from pds.pdc.migration.errors import MigrationStateError
+from pds.pdc.migration.errors import MigrationStoppedError
 
 HEADER = [
     "action",
@@ -44,7 +46,7 @@ class FakeS3:
         self.objects = objects
         self.deleted = []
 
-    def head_object(self, Bucket, Key, ChecksumMode):
+    def head_object(self, Bucket, Key, ChecksumMode=None):
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
         return self.objects[Key]
@@ -56,19 +58,17 @@ class FakeS3:
             self.objects.pop(key, None)  # a delete marker hides the key; the data stays as a noncurrent version
         return {}
 
-    def get_paginator(self, name):
-        s3 = self
-
-        class Paginator:
-            def paginate(self, Bucket, Prefix):
-                contents = [
-                    {"Key": k, "Size": v["ContentLength"], "ETag": v["ETag"]}
-                    for k, v in sorted(s3.objects.items())
-                    if k.startswith(Prefix)
-                ]
-                return [{"Contents": contents[:2]}, {"Contents": contents[2:]}]
-
-        return Paginator()
+    def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+        contents = [
+            {"Key": k, "Size": v["ContentLength"], "ETag": v["ETag"]}
+            for k, v in sorted(self.objects.items())
+            if k.startswith(Prefix)
+        ]
+        start = int(ContinuationToken or 0)
+        page = {"Contents": contents[start : start + 2]}
+        if start + 2 < len(contents):
+            page.update({"IsTruncated": True, "NextContinuationToken": str(start + 2)})
+        return page
 
 
 def test_content_matches_ignores_metadata_but_not_bytes():
@@ -78,6 +78,15 @@ def test_content_matches_ignores_metadata_but_not_bytes():
     assert dm.content_matches(head(crc="other"), head()) == "crc64nvme_mismatch"
     assert dm.content_matches(head(etag="m-2", crc=None), head(etag="m-2", crc=None)) == "no_comparable_hash"
     assert dm.content_matches(head(etag="m-2"), head(etag="m-3")) is None  # multipart ETags, same checksum
+
+
+def test_content_matches_does_not_treat_kms_etags_as_content_hashes():
+    kms = {**head(crc=None), "ServerSideEncryption": "aws:kms"}
+    assert dm.content_matches(kms, head(crc=None)) == "no_comparable_hash"
+    assert dm.content_matches({**head(crc=None), "SSECustomerAlgorithm": "AES256"}, head(crc=None)) == (
+        "no_comparable_hash"
+    )
+    assert dm.content_matches({**head(), "ServerSideEncryption": "aws:kms"}, head()) is None  # the checksums agree
 
 
 @pytest.fixture
@@ -243,3 +252,94 @@ def test_delete_keys_gives_up_on_a_persistent_transient_error(monkeypatch):
             return {"Errors": [{"Key": "PDS4/A/x", "Code": "SlowDown"}]}
 
     assert dm.delete_keys(Stuck({}), "bkt", ["PDS4/A/x"]) == ["PDS4/A/x"]
+
+
+def test_a_source_overwritten_after_planning_is_never_deleted(scenario):
+    s3, db = scenario
+    s3.objects["PDS4/A/new"] = head(etag="overwritten")  # same key, new bytes, after the plan was made
+    out = io.StringIO()
+    assert dm.delete_copied_sources(None, "bkt", db, csv.writer(out), out, workers=2) == 2
+    assert "PDS4/A/new" in s3.objects
+    assert "PDS4/A/new" not in out.getvalue()
+    assert db.counts()[ex.SOURCE_CHANGED] == (1, 10)
+    assert db.failures() == []
+
+
+def test_a_source_that_is_already_gone_is_recorded_as_deleted(scenario):
+    s3, db = scenario
+    del s3.objects["PDS4/A/new"]  # deleted by an earlier run that stopped before saving its state
+    out = io.StringIO()
+    assert dm.delete_copied_sources(None, "bkt", db, csv.writer(out), out, workers=2) == 2
+    assert db.counts()[ex.SOURCE_DELETED] == (3, 30)
+
+
+def test_a_duplicate_overwritten_after_planning_is_kept(scenario):
+    s3, db = scenario
+    dm.delete_copied_sources(None, "bkt", db, csv.writer(io.StringIO()), io.StringIO(), workers=2)
+    s3.objects["PDS4/A/dup"] = head(etag="e1", crc="c1", size=11)  # replaced by a different object
+    out = io.StringIO()
+    deleted, skipped = dm.delete_duplicates(None, "bkt", db, csv.writer(out), out, workers=2)
+    assert (deleted, skipped) == (1, 2)
+    assert "PDS4/A/dup" in s3.objects
+
+
+def test_a_junk_key_replaced_after_planning_is_kept(scenario):
+    s3, db = scenario
+    s3.objects["PDS4/A/.DS_Store"] = head(size=99, etag="other")
+    out = io.StringIO()
+    assert dm.delete_junk(None, "bkt", db, csv.writer(out), out) == 0
+    assert "PDS4/A/.DS_Store" in s3.objects
+    assert db.removal_counts()[("JUNK", "skipped")] == 1
+
+
+def test_a_multipart_copy_is_deleted_only_while_its_verified_destination_etag_is_unchanged(tmp_path, monkeypatch):
+    plan = write_plan(tmp_path / "plan.csv", [("MOVE", "PDS4/A/big", "pds4/A/big", 10, "m-3", "")])
+    s3 = FakeS3({"PDS4/A/big": head(etag="m-3"), "pds4/A/big": head(etag="d1")})
+    monkeypatch.setattr(dm, "s3_client", lambda session: s3)
+    db = ex.ExecDb(":memory:")
+    db.load_plan(plan)
+    db.set_verified([("d1", "PDS4/A/big")])
+
+    s3.objects["pds4/A/big"] = head(etag="replacement")  # same size, different object
+    dm.list_destinations(None, "bkt", ["pds4/A/"], db)
+    assert db.copy_counts_by_deletability() == {"deletable": 0, "blocked": 1}
+
+    s3.objects["pds4/A/big"] = head(etag="d1")
+    dm.list_destinations(None, "bkt", ["pds4/A/"], db)
+    assert db.copy_counts_by_deletability() == {"deletable": 1, "blocked": 0}
+
+
+def test_a_multipart_copy_verified_before_its_etag_was_recorded_is_blocked_and_requeued(tmp_path, monkeypatch):
+    plan = write_plan(tmp_path / "plan.csv", [("MOVE", "PDS4/A/big", "pds4/A/big", 10, "m-3", "")])
+    s3 = FakeS3({"PDS4/A/big": head(etag="m-3"), "pds4/A/big": head(etag="d1")})
+    monkeypatch.setattr(dm, "s3_client", lambda session: s3)
+    db = ex.ExecDb(":memory:")
+    db.load_plan(plan)
+    db.set_states([(ex.VERIFIED, None, "PDS4/A/big")])
+    dm.list_destinations(None, "bkt", ["pds4/A/"], db)
+    assert db.copy_counts_by_deletability() == {"deletable": 0, "blocked": 1}
+    assert db.requeue_unrecorded_verifications() == 1
+    assert db.counts() == {ex.COPIED: (1, 10)}
+
+
+def test_a_state_file_is_bound_to_its_bucket():
+    db = ex.ExecDb(":memory:")
+    ex.bind_state_to_bucket(db, "bucket-a")
+    ex.bind_state_to_bucket(db, "bucket-a")
+    with pytest.raises(MigrationStateError):
+        ex.bind_state_to_bucket(db, "bucket-b")
+
+
+def test_a_failure_while_listing_a_later_page_is_a_clean_resumable_stop(scenario, monkeypatch):
+    s3, db = scenario
+
+    class FailsOnPageTwo(FakeS3):
+        def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+            if ContinuationToken:
+                raise ClientError({"Error": {"Code": "AccessDenied"}}, "ListObjectsV2")
+            return super().list_objects_v2(Bucket, Prefix, ContinuationToken)
+
+    flaky = FailsOnPageTwo(dict(s3.objects))
+    monkeypatch.setattr(dm, "s3_client", lambda session: flaky)
+    with pytest.raises(MigrationStoppedError):
+        dm.list_destinations(None, "bkt", ["PDS4/A/"], db)

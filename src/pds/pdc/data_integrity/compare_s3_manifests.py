@@ -80,7 +80,8 @@ Output files:
 
 Exit codes:
     0 — PASS: every OLD object is either confirmed present in NEW or is
-              unverifiable due to a multipart ETag (i.e. missing_count == 0)
+              unverifiable due to a multipart ETag (i.e. no missing objects and
+              no rows without a usable checksum)
     1 — FAIL: one or more OLD objects with stable checksums have no matching
               signature in NEW, or there are unverifiable rows beyond multipart
               ETags
@@ -101,6 +102,11 @@ from typing import Optional
 from typing import Tuple
 
 _MULTIPART_ETAG_RE = re.compile(r"^[0-9a-fA-F]+-\d+$")
+
+
+class ManifestHeaderError(ValueError):
+    """A manifest's header cannot be mapped onto the columns of the first manifest."""
+
 
 MANIFEST_FIELDNAMES = ["bucket", "key", "size", "checksum_algorithm", "checksum_type", "checksum_value", "etag"]
 
@@ -177,9 +183,11 @@ def _open_csv(path: str) -> io.TextIOWrapper:
 def _iter_rows(paths: list) -> Iterator[Dict[str, str]]:
     """Yield rows from all manifest CSVs with consistent fieldnames.
 
-    The first file's header determines the canonical fieldnames.
-    Subsequent files that lack a header (or have a different header)
-    are read with those canonical fieldnames so all rows are consistent.
+    The first file's header determines the canonical fieldnames.  A later file
+    may have no header (its first line is data), the same header, or the same
+    columns in a different order (rows are keyed by that file's own header).
+    A later header whose columns differ from the canonical set is rejected,
+    because its values cannot be mapped onto the canonical columns.
     """
     canonical: Optional[list] = None
     for path in paths:
@@ -188,25 +196,33 @@ def _iter_rows(paths: list) -> Iterator[Dict[str, str]]:
             first_line = f.readline()
             if not first_line:
                 continue
-            first_vals = next(csv.reader([first_line.rstrip("\n")]))
+            first_vals = next(csv.reader([first_line.rstrip("\r\n")]))
+            is_header = _looks_like_header(first_vals)
 
             if canonical is None:
-                # Decide whether the first line is a header or data.
-                if first_vals == MANIFEST_FIELDNAMES or first_vals[0] in ("bucket", "key"):
-                    # Looks like a header — use it as canonical fieldnames.
+                if is_header:
                     canonical = first_vals
                 else:
                     # No header — use the known manifest fieldnames and emit first line as data.
                     canonical = MANIFEST_FIELDNAMES
                     yield dict(zip(canonical, first_vals))
+                yield from csv.DictReader(f, fieldnames=canonical)
+            elif is_header:
+                if set(first_vals) != set(canonical) or len(first_vals) != len(canonical):
+                    raise ManifestHeaderError(
+                        f"{path}: header {first_vals} is incompatible with the first manifest's header {canonical}"
+                    )
+                # Same columns (possibly reordered): key rows by this file's own header.
+                yield from csv.DictReader(f, fieldnames=first_vals)
             else:
-                if first_vals != canonical:
-                    # No header — first line is data; emit it then read the rest.
-                    yield dict(zip(canonical, first_vals))
-                # Either way, the header was consumed; use canonical fieldnames for
-                # the remainder so all rows are consistently keyed.
+                # No header — first line is data; emit it then read the rest.
+                yield dict(zip(canonical, first_vals))
+                yield from csv.DictReader(f, fieldnames=canonical)
 
-            yield from csv.DictReader(f, fieldnames=canonical)
+
+def _looks_like_header(values: list) -> bool:
+    """Return True if a manifest's first line names columns rather than holding an object row."""
+    return values == MANIFEST_FIELDNAMES or {"bucket", "key"}.issubset(values)
 
 
 def _usable_signature(row: Dict[str, str]) -> bool:
@@ -536,7 +552,8 @@ def main() -> int:
         except OSError:
             pass
 
-    success = missing_count == 0
+    # Multipart-ETag rows are tolerated (reported as unverifiable); rows with no usable checksum are not.
+    success = missing_count == 0 and unverifiable_no_checksum == 0
 
     print("=== S3 Manifest Comparison Summary ===")
     print(f"Source bucket:                                    {old_bucket}")

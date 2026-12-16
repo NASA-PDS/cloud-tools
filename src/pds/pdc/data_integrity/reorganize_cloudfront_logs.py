@@ -7,7 +7,7 @@ Moves objects matching the CloudFront log naming pattern:
 
 from the top-level of a bucket into:
 
-  cloudfront/access/w3c/pds-unknown/year=YYYY/month=MM/day=DD/<filename>
+  cloudfront/access/w3c/portal-legacy/year=YYYY/month=MM/day=DD/<filename>
 
 The move is a copy followed by a delete — S3 has no native rename.  The script
 is idempotent: objects already at the destination are not re-copied, and objects
@@ -21,7 +21,7 @@ Usage
 
 Optional
 --------
-  --dest-prefix PREFIX   Base prefix (default: cloudfront/access/w3c/pds-unknown)
+  --dest-prefix PREFIX   Base prefix (default: cloudfront/access/w3c/portal-legacy)
   --region REGION        AWS region (default: us-east-1)
   --source-prefix PREFIX Restrict to keys under this prefix (default: scan top level)
   --workers N            Parallel move threads (default: 16)

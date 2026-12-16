@@ -5,9 +5,12 @@ import pytest
 from botocore.exceptions import ClientError
 
 from pds.pdc.migration import s3_common
+from pds.pdc.migration.errors import LabelUnreadError
 from pds.pdc.migration.errors import MigrationPlanError
+from pds.pdc.migration.errors import MigrationStateError
 from pds.pdc.migration.errors import MigrationStoppedError
 from pds.pdc.migration.plan_prefix_migration import apply_head
+from pds.pdc.migration.plan_prefix_migration import bind_db_to_bucket
 from pds.pdc.migration.plan_prefix_migration import collect_label_keys
 from pds.pdc.migration.plan_prefix_migration import DROP
 from pds.pdc.migration.plan_prefix_migration import find_label
@@ -37,7 +40,9 @@ from pds.pdc.migration.rules import split_source_key
 from pds.pdc.migration.s3_common import wait_for_recovery
 
 
-def make(key, size=10, mtime=None, md5=None, crc=None, etag=None, modified="2025-01-01T00:00:00+00:00"):
+def make(
+    key, size=10, mtime=None, md5=None, crc=None, etag=None, modified="2025-01-01T00:00:00+00:00", etag_ok=True
+):
     top, rel = split_source_key(key)
     return SourceObject(
         key=key,
@@ -51,6 +56,7 @@ def make(key, size=10, mtime=None, md5=None, crc=None, etag=None, modified="2025
         mtime=mtime,
         md5=md5,
         crc64nvme=crc,
+        etag_ok=etag_ok,
     )
 
 
@@ -541,6 +547,8 @@ def test_db_flags_only_colliding_groups_whose_objects_differ():
             make("PDS4/MAVEN11/.DS_Store"),
         ]
     )
+    # A HEAD showed that the ETags of the identical pair are content hashes.
+    db.save_heads([(k, None, None, None, True) for k in ("PDS4/MAVEN/a/same.xml", "PDS4/MAVEN11/a/same.xml")])
     assert db.mark_needs_head() == 4
     batch = db.next_head_batch("", 100)
     assert batch == [
@@ -603,7 +611,126 @@ def test_db_finds_a_kept_duplicate_by_content_within_the_family():
             make("PDS4/MAVEN13/ngims_bundleD13/x.csv", size=7, etag="abc"),
         ]
     )
+    assert db.find_kept_duplicate(7, "abc", ["MAVEN", "MAVEN13", "MAVEN42"]) is None  # ETag not confirmed by a HEAD
+    db.save_heads([("PDS4/MAVEN42/ngims_bundle/x.csv", None, None, None, True)])
     assert db.find_kept_duplicate(7, "abc", ["MAVEN", "MAVEN13", "MAVEN42"]) == "PDS4/MAVEN42/ngims_bundle/x.csv"
     assert db.find_kept_duplicate(7, "abc", ["MAVEN13"]) is None  # the garbage object itself is not "kept"
     assert db.find_kept_duplicate(8, "abc", ["MAVEN42"]) is None
     assert db.find_kept_duplicate(7, "abc-2", ["MAVEN42"]) is None  # multipart ETags are never trusted
+
+
+def test_an_etag_not_confirmed_as_a_content_hash_does_not_make_objects_identical():
+    a = make("PDS4/MAVEN/f", etag="same", etag_ok=False)
+    b = make("PDS4/MAVEN11/f", etag="same", etag_ok=False)
+    assert not same_content(a, b)  # e.g. SSE-KMS ETags, which are not hashes of the bytes
+    assert same_content(make("PDS4/MAVEN/f", etag="same"), make("PDS4/MAVEN11/f", etag="same"))
+    # Another hash can still prove it: the ETags are ignored and the CRC64NVME checksums decide.
+    assert same_content(
+        make("PDS4/MAVEN/f", etag="x", crc="c", etag_ok=False), make("PDS4/MAVEN11/f", etag="y", crc="c", etag_ok=False)
+    )
+    assert not same_content(
+        make("PDS4/MAVEN/f", etag="x", crc="c1", etag_ok=False), make("PDS4/MAVEN11/f", etag="x", crc="c2", etag_ok=False)
+    )
+
+
+def test_unconfirmed_etags_of_a_colliding_pair_are_flagged_for_a_HEAD_and_for_ranking():
+    db = PlanDb(":memory:")
+    db.insert_objects(
+        [
+            make("PDS4/MAVEN/a/same.xml", size=5, etag="s"),
+            make("PDS4/MAVEN11/a/same.xml", size=5, etag="s"),
+            make("PDS4/MAVEN/a/multi.xml", size=5, etag="m-3"),
+            make("PDS4/MAVEN11/a/multi.xml", size=5, etag="m-3"),
+            make("PDS4/MAVEN/a/solo.xml"),
+        ]
+    )
+    assert db.mark_check_etag() == 2  # the single-part pair; a multipart ETag is never a hash, a lone object has no twin
+    assert db.next_head_batch("", 10, "check_etag") == ["PDS4/MAVEN/a/same.xml", "PDS4/MAVEN11/a/same.xml"]
+    db.save_heads([(k, None, None, None, False) for k in db.next_head_batch("", 10, "check_etag")])  # SSE-KMS
+    assert db.pending_head_count("check_etag") == 0
+    # The multipart pair still needs a HEAD for its mtime; the pair whose ETag cannot be trusted was just HEAD-ed
+    # but is flagged too, so that it is ranked and its labels are read like any other differing pair.
+    assert db.mark_needs_head() == 2
+    assert db.next_head_batch("", 10) == ["PDS4/MAVEN/a/multi.xml", "PDS4/MAVEN11/a/multi.xml"]
+    assert [o.key for o in db.iter_flagged_objects()] == [
+        "PDS4/MAVEN/a/multi.xml",
+        "PDS4/MAVEN/a/same.xml",
+        "PDS4/MAVEN11/a/multi.xml",
+        "PDS4/MAVEN11/a/same.xml",
+    ]
+
+
+def test_a_garbage_object_and_its_possible_duplicate_are_flagged_for_a_HEAD():
+    db = PlanDb(":memory:")
+    db.insert_objects(
+        [
+            make("PDS4/MAVEN13/ngims_bundleD13/x.csv", size=7, etag="abc"),
+            make("PDS4/MAVEN42/ngims_bundle/x.csv", size=7, etag="abc"),
+            make("PDS4/MAVEN42/ngims_bundle/other.csv", size=7, etag="zzz"),
+        ]
+    )
+    assert db.mark_check_etag() == 2
+    assert db.next_head_batch("", 10, "check_etag") == [
+        "PDS4/MAVEN13/ngims_bundleD13/x.csv",
+        "PDS4/MAVEN42/ngims_bundle/x.csv",
+    ]
+
+
+def test_an_older_database_is_upgraded_and_its_head_results_are_redone(tmp_path):
+    import sqlite3
+
+    path = str(tmp_path / "old.db")
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE objects (key TEXT PRIMARY KEY, top TEXT NOT NULL, rel TEXT NOT NULL, size INTEGER NOT NULL,"
+        " etag TEXT NOT NULL, last_modified TEXT NOT NULL, category TEXT NOT NULL, dst TEXT NOT NULL,"
+        " mtime INTEGER, md5 TEXT, crc64nvme TEXT, head_done INTEGER NOT NULL DEFAULT 0, needs_head INTEGER NOT NULL DEFAULT 0);"
+        "INSERT INTO objects VALUES ('PDS4/MAVEN/f', 'MAVEN', 'f', 1, 'e', 't', 'MERGE', 'pds4/MAVEN/f', 5, NULL, NULL, 1, 1);"
+    )
+    conn.commit()
+    conn.close()
+    db = PlanDb(path)
+    assert db.pending_head_count("needs_head") == 1  # HEAD-ed before ETag trust was recorded, so HEAD it again
+
+
+def test_a_label_that_could_not_be_read_holds_its_group_for_review():
+    older = make("PDS4/MAVEN/a/f.xml", mtime=1, crc="c1")
+    newer = make("PDS4/MAVEN11/a/f.xml", mtime=2, crc="c2")
+
+    def unread(obj):
+        raise LabelUnreadError("not read")
+
+    rows = plan_group("pds4/MAVEN/a/f.xml", [older, newer], WINNER_MTIME, lambda d: False, unread)
+    assert {r.action for r in rows} == {REVIEW}
+    assert {r.reason for r in rows} == {"label_unread"}
+
+
+def test_db_tells_an_unread_label_from_one_without_a_version_id():
+    db = PlanDb(":memory:")
+    db.add_labels(["PDS4/MAVEN/a/f.xml", "PDS4/MAVEN/a/g.xml"])
+    db.save_versions([("PDS4/MAVEN/a/g.xml", None, [])])
+    assert db.label_state("PDS4/MAVEN/a/f.xml") == (False, None)  # not read
+    assert db.label_state("PDS4/MAVEN/a/g.xml") == (True, None)  # read, no version_id
+    assert db.label_state("PDS4/MAVEN/a/never_queued.xml") is None
+
+
+def test_a_superseded_key_used_by_another_source_prefix_holds_the_older_version_for_review():
+    # A source prefix literally named "superseded" maps onto the key an older MAVEN object would be superseded to.
+    older = make("PDS4/MAVEN/a/f.xml", mtime=1, crc="c1")
+    newer = make("PDS4/MAVEN11/a/f.xml", mtime=2, crc="c2")
+    rows = plan_group(
+        "pds4/MAVEN/a/f.xml", [older, newer], WINNER_MTIME, lambda d: d == "pds4/superseded/MAVEN/a/f.xml", lambda o: None
+    )
+    got = by_src(rows)
+    assert got["PDS4/MAVEN11/a/f.xml"].action == MOVE
+    assert got["PDS4/MAVEN/a/f.xml"].action == REVIEW
+    assert got["PDS4/MAVEN/a/f.xml"].reason == "superseded_destination_taken"
+    assert got["PDS4/MAVEN/a/f.xml"].dst_key == ""
+
+
+def test_a_working_database_is_bound_to_its_bucket():
+    db = PlanDb(":memory:")
+    bind_db_to_bucket(db, "bucket-a")
+    bind_db_to_bucket(db, "bucket-a")
+    with pytest.raises(MigrationStateError):
+        bind_db_to_bucket(db, "bucket-b")

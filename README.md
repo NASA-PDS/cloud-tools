@@ -237,9 +237,9 @@ A *family* is a base prefix plus its numbered or `v<N>` prefixes (`MAVEN`, `InSi
 | `SUPERSEDE` | Copied to `pds4/superseded/<prefix>/<path>`: an older version with no label or no `version_id`, or one whose renamed key is taken |
 | `DROP` | Byte-identical to an object that is kept; the source is deleted and nothing is copied |
 | `JUNK` | `.DS_Store`, `._*` and `.*.swp` files; the source is deleted and nothing is copied |
-| `REVIEW` | Colliding objects with no `mtime`; written to the review CSV and left untouched |
+| `REVIEW` | Colliding objects with no `mtime`, whose label could not be read, or whose `pds4/superseded/` key is already used by another object; written to the review CSV and left untouched |
 
-When several objects map to the same new key, the newest one wins. "Newest" is the `mtime` in the `s3cmd-attrs` user metadata, never the S3 last-modified time. Two objects are identical only when their sizes match and their single-part ETag or CRC64NVME checksum agrees. Older versions are classified by the `<version_id>` in the object's PDS4 label: the object itself for an `.xml` file, the same-named `.xml` for a data file, or a label in the same directory whose `<file_name>` names the file.
+When several objects map to the same new key, the newest one wins. "Newest" is the `mtime` in the `s3cmd-attrs` user metadata, never the S3 last-modified time. Two objects are identical only when their sizes match and their CRC64NVME checksum, s3cmd md5 or single-part ETag agrees. An ETag counts only when a HEAD shows the object is unencrypted or uses SSE-S3: the ETag of an SSE-KMS or SSE-C object is not a hash of its bytes. Older versions are classified by the `<version_id>` in the object's PDS4 label: the object itself for an `.xml` file, the same-named `.xml` for a data file, or a label in the same directory whose `<file_name>` names the file.
 
 ### Workflow
 
@@ -271,15 +271,17 @@ The execute and delete commands require either `--dry-run` or `--execute` and re
 
 Every command saves its progress after each batch (the plan in `<plan>.db`, the copy and delete steps in `<plan>.exec.db`). If a run stops because of a VPN drop, expired credentials or Ctrl-C, run the same command again and it continues where it stopped. A short outage is retried for up to 15 minutes before the command stops, and S3 throttling (`SlowDown`) is retried with exponential backoff; lower `--workers` if it keeps happening. Do not run two copies of the same command against one plan at the same time.
 
-The copy and delete steps are tied to the exact plan file they started with and refuse a plan that has changed.
+The copy and delete steps are tied to the exact plan file and the bucket they started with and refuse a plan that has changed or a different bucket. The planner's working database is tied to its bucket too. Rerunning the planner with the same database reuses its listing and HEAD results; use a new `--output` (or `--db`) to plan from the current state of the bucket.
 
 ### Safety checks
 
-- The copy step never overwrites or deletes. On a fresh start it refuses to run if a destination prefix already holds objects.
-- A copy counts as verified only when its size, its ETag or CRC64NVME checksum, its user metadata and its content type match the source, and the source still has the size and ETag recorded in the plan.
-- The delete step removes only the exact keys named in the plan, never a prefix. It requires every copy to be verified (or `--allow-partial`), and it lists the destination to confirm each verified copy is still present with the planned size and ETag.
-- A `DROP` source is deleted only if the object that keeps its content has a verified copy and a fresh comparison of size, ETag and CRC64NVME between the two agrees.
+- The copy step never deletes and never overwrites: every copy is a conditional `CopyObject` (`IfNoneMatch`), so S3 itself refuses to replace an object that already exists at the destination, including with `--allow-existing-destinations`. An object that is already there is kept and verified against its source, and fails verification if it is not the copy. On a fresh start the copy step also refuses to run if a destination prefix already holds objects.
+- A copy counts as verified only when its size, its ETag (where both are content hashes) or CRC64NVME checksum, its user metadata and its content type match the source, and the source still has the size and ETag recorded in the plan, whether the ETag is single-part or multipart. The destination ETag at verification is recorded.
+- The delete step removes only the exact keys named in the plan, never a prefix. It requires every copy to be verified (or `--allow-partial`), and it lists the destination to confirm each verified copy is still present with the size and ETag that were verified.
+- Just before a source is deleted, it is HEAD-ed again and deleted only if its size and ETag still match the plan. A key overwritten after planning is never deleted. The same check applies to `JUNK` keys.
+- A `DROP` source is deleted only if the object that keeps its content has a verified copy and a fresh comparison of size, ETag and CRC64NVME between the two agrees. ETags are compared only where both are content hashes (single-part, not SSE-KMS or SSE-C).
 - Each deleted key is written to `<plan>.deleted.csv`, with where its content is kept, before it is deleted.
+- A multipart copy verified by an earlier version of the tool has no recorded destination ETag, so the delete step blocks it; rerun `pdc-execute-prefix-migration` and it is verified again.
 
 ### Restoring a deleted source
 

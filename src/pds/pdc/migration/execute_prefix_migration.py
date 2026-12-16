@@ -3,8 +3,9 @@ r"""Copy the objects in a migration plan to their new keys and verify every copy
 
 Reads the plan CSV written by ``pdc-plan-prefix-migration`` and, for every MOVE, RENAME, SUPERSEDE and GARBAGE
 row, server-side copies ``src_key`` to ``dst_key`` within the bucket, then compares each copy with its source.
-Nothing is ever deleted or overwritten here: sources are left in place, and a fresh start refuses to run if
-any destination prefix already holds objects.
+Nothing is ever deleted or overwritten here: sources are left in place, every copy is conditional so S3 itself
+refuses to overwrite an existing object, and a fresh start refuses to run if any destination prefix already
+holds objects.
 
 You must choose a mode:
 
@@ -13,11 +14,13 @@ You must choose a mode:
 
 Progress is kept in a SQLite state file (``<plan>.exec.db`` by default), saved after every batch, so a run
 interrupted by a VPN drop or expired credentials continues where it stopped when you rerun the same command.
-A state file is tied to the exact plan it was started with; a changed plan is refused.
+A state file is tied to the exact plan and bucket it was started with; a changed plan or another bucket is
+refused.
 
-An object counts as verified only when its size, its single-part ETag or CRC64NVME checksum (at least one of
-them must be comparable), its user metadata and its content type match the source, and the source still has
-the size and ETag recorded in the plan.
+An object counts as verified only when its size, its ETag (where both are content MD5s: single-part and not
+SSE-KMS or SSE-C) or CRC64NVME checksum (at least one of them must be comparable), its user metadata and its
+content type match the source, and the source still has the size and ETag recorded in the plan.  The ETag the
+destination had when it was verified is recorded, and the delete step requires it to be unchanged.
 
 Usage
 -----
@@ -34,7 +37,8 @@ Optional
   --state FILE             SQLite state file (default: <plan>.exec.db)
   --retry-failed           Retry objects whose copy or verification failed on an earlier run
   --allow-existing-destinations
-                           Start even though destination prefixes already hold objects
+                           Start even though destination prefixes already hold objects (an object already at a
+                           destination is never overwritten; it is verified against its source instead)
   --region REGION          AWS region (default: us-west-2)
   --log-level LEVEL        DEBUG | INFO | WARNING | ERROR (default: INFO)
 """
@@ -64,6 +68,7 @@ from pds.pdc.migration.errors import MigrationPlanError
 from pds.pdc.migration.errors import MigrationStateError
 from pds.pdc.migration.errors import MigrationStoppedError
 from pds.pdc.migration.rules import SUPERSEDED_PREFIX
+from pds.pdc.migration.s3_common import etag_is_content_md5
 from pds.pdc.migration.s3_common import resumable
 from pds.pdc.migration.s3_common import run_batches
 from pds.pdc.migration.s3_common import s3_client
@@ -82,6 +87,8 @@ VERIFIED = "verified"
 SOURCE_DELETED = "source_deleted"
 COPY_FAILED = "copy_failed"
 VERIFY_FAILED = "verify_failed"
+# A verified copy whose source was found changed (or gone) when the delete step checked it; never deleted.
+SOURCE_CHANGED = "source_changed"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS copies (
@@ -91,7 +98,8 @@ CREATE TABLE IF NOT EXISTS copies (
     size INTEGER NOT NULL,
     etag TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending',
-    error TEXT
+    error TEXT,
+    dst_etag TEXT
 );
 CREATE INDEX IF NOT EXISTS copies_state ON copies (state, src_key);
 CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -106,6 +114,10 @@ CREATE TABLE IF NOT EXISTS removals (
 );
 CREATE TABLE IF NOT EXISTS dst_seen (key TEXT PRIMARY KEY, size INTEGER NOT NULL, etag TEXT NOT NULL);
 """
+
+# The ETag a verified copy must still have at its destination: the one recorded when it was verified or, for a
+# single-part copy verified before it was recorded, the source's.  NULL (no match) for a multipart copy without one.
+_EXPECTED_DST_ETAG = "COALESCE(c.dst_etag, CASE WHEN INSTR(c.etag, '-') = 0 THEN c.etag END)"
 
 
 # ---------------------------------------------------------------------------
@@ -154,12 +166,14 @@ def compare_heads(src: dict, dst: dict, planned_size: int, planned_etag: str) ->
     """
     src_etag = src.get("ETag", "").strip('"')
     dst_etag = dst.get("ETag", "").strip('"')
-    if src["ContentLength"] != planned_size or ("-" not in planned_etag and src_etag != planned_etag):
+    # The planned ETag is compared as an identity token for every object, multipart or not: it cannot show that
+    # two different objects hold the same bytes, but it does show that this key was not overwritten after planning.
+    if src["ContentLength"] != planned_size or src_etag != planned_etag:
         return "source_changed_since_plan"
     if dst["ContentLength"] != src["ContentLength"]:
         return "size_mismatch"
     compared = False
-    if "-" not in src_etag and "-" not in dst_etag:
+    if etag_is_content_md5(src) and etag_is_content_md5(dst):
         if src_etag != dst_etag:
             return "etag_mismatch"
         compared = True
@@ -190,6 +204,9 @@ class ExecDb:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(_SCHEMA)
+        if "dst_etag" not in {r[1] for r in self._conn.execute("PRAGMA table_info(copies)")}:
+            self._conn.execute("ALTER TABLE copies ADD COLUMN dst_etag TEXT")
+            self._conn.commit()
         self._lock = threading.Lock()
 
     def meta(self, name: str) -> Optional[str]:
@@ -253,6 +270,27 @@ class ExecDb:
         with self._lock:
             self._conn.executemany("UPDATE copies SET state = ?, error = ? WHERE src_key = ?", updates)
             self._conn.commit()
+
+    def set_verified(self, updates: List[Tuple[str, str]]) -> None:
+        """Mark copies verified, recording the destination ETag that was verified, from ``(dst_etag, src_key)``."""
+        with self._lock:
+            self._conn.executemany("UPDATE copies SET state = ?, error = NULL, dst_etag = ? WHERE src_key = ?",
+                                   [(VERIFIED, dst_etag, key) for dst_etag, key in updates])
+            self._conn.commit()
+
+    def requeue_unrecorded_verifications(self) -> int:
+        """Send verified multipart copies that have no recorded destination ETag back to be verified again.
+
+        A multipart source ETag does not describe its copy, so such a copy can only be re-checked against the
+        destination ETag that was seen when it was verified.  Returns how many were queued.
+        """
+        with self._lock:
+            n = self._conn.execute(
+                "UPDATE copies SET state = ? WHERE state = ? AND dst_etag IS NULL AND INSTR(etag, '-') > 0",
+                (COPIED, VERIFIED),
+            ).rowcount
+            self._conn.commit()
+        return n
 
     def retry_failed(self) -> int:
         """Put failed objects back in line: failed copies are retried, failed verifications re-checked."""
@@ -323,9 +361,9 @@ class ExecDb:
         """Count verified copies whose destination was just seen with the planned size and ETag, and those not."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*), SUM(s.key IS NOT NULL) FROM copies c LEFT JOIN dst_seen s "
-                "ON s.key = c.dst_key AND s.size = c.size AND (s.etag = c.etag OR INSTR(c.etag, '-') > 0) "
-                "WHERE c.state = ?",
+                f"SELECT COUNT(*), SUM(s.key IS NOT NULL) FROM copies c LEFT JOIN dst_seen s "
+                f"ON s.key = c.dst_key AND s.size = c.size AND s.etag = {_EXPECTED_DST_ETAG} "
+                f"WHERE c.state = ?",
                 (VERIFIED,),
             ).fetchone()
         eligible = row[1] or 0
@@ -335,9 +373,9 @@ class ExecDb:
         """Return up to *limit* ``(src_key, dst_key, size, etag)`` of verified copies that may be deleted."""
         with self._lock:
             cur = self._conn.execute(
-                "SELECT c.src_key, c.dst_key, c.size, c.etag FROM copies c JOIN dst_seen s "
-                "ON s.key = c.dst_key AND s.size = c.size AND (s.etag = c.etag OR INSTR(c.etag, '-') > 0) "
-                "WHERE c.state = ? AND c.src_key > ? ORDER BY c.src_key LIMIT ?",
+                f"SELECT c.src_key, c.dst_key, c.size, c.etag FROM copies c JOIN dst_seen s "
+                f"ON s.key = c.dst_key AND s.size = c.size AND s.etag = {_EXPECTED_DST_ETAG} "
+                f"WHERE c.state = ? AND c.src_key > ? ORDER BY c.src_key LIMIT ?",
                 (VERIFIED, after, limit),
             )
             return list(cur)
@@ -349,12 +387,13 @@ class ExecDb:
     def kept_copy(self, key: str) -> Optional[Tuple[str, int, str, str]]:
         """Follow a DROP chain from *key* to the copied object that keeps its content.
 
-        Returns ``(dst_key, size, etag, state)`` of that copy, or None if the chain does not end at a copy row.
+        Returns ``(dst_key, size, dst_etag, state)`` of that copy, or None if the chain does not end at a copy
+        row.  ``dst_etag`` is the destination ETag that was verified, or None if it cannot be revalidated.
         """
         with self._lock:
             for _ in range(20):
                 row = self._conn.execute(
-                    "SELECT dst_key, size, etag, state FROM copies WHERE src_key = ?", (key,)
+                    f"SELECT c.dst_key, c.size, {_EXPECTED_DST_ETAG}, c.state FROM copies c WHERE c.src_key = ?", (key,)
                 ).fetchone()
                 if row:
                     return row
@@ -366,11 +405,16 @@ class ExecDb:
                 key = step[0]
         return None
 
-    def seen_at_destination(self, key: str, size: int, etag: str) -> bool:
-        """Return True if the destination listing holds *key* with this size (and ETag, unless multipart)."""
+    def seen_at_destination(self, key: str, size: int, etag: Optional[str]) -> bool:
+        """Return True if the destination listing holds *key* with exactly this size and ETag.
+
+        A missing *etag* (a copy whose verified destination ETag was never recorded) is never seen.
+        """
+        if etag is None:
+            return False
         with self._lock:
             row = self._conn.execute("SELECT size, etag FROM dst_seen WHERE key = ?", (key,)).fetchone()
-        return bool(row) and row[0] == size and (row[1] == etag or "-" in etag)
+        return bool(row) and row[0] == size and row[1] == etag
 
     def next_removals(self, action: str, after: str, limit: int) -> List[Tuple[str, str, int, str]]:
         """Return up to *limit* pending ``(src_key, reference_key, size, etag)`` removals of one action."""
@@ -409,6 +453,10 @@ def copy_one(s3, bucket: str, src_key: str, dst_key: str, size: int) -> tuple:
 
     ``status`` is ``copied`` or ``failed``.  An AWS error other than a missing source is returned in the
     second position instead, so the batch runner can treat repeated ones as an outage.
+
+    The copy is conditional (``IfNoneMatch="*"``), so S3 itself refuses to overwrite an object that is already at
+    the destination.  Such an object is reported as ``copied`` and left alone; verification then accepts it only
+    if it matches the source (as it does after an earlier, interrupted run) and fails it otherwise.
     """
     if size > MAX_COPY_OBJECT_BYTES:
         return src_key, "failed", "object_over_5GiB_needs_multipart_copy"
@@ -421,10 +469,14 @@ def copy_one(s3, bucket: str, src_key: str, dst_key: str, size: int) -> tuple:
             TaggingDirective="COPY",
             ServerSideEncryption="AES256",
             ChecksumAlgorithm="CRC64NVME",
+            IfNoneMatch="*",
         )
     except ClientError as e:
-        if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+        code = e.response.get("Error", {}).get("Code")
+        if code in ("NoSuchKey", "404"):
             return src_key, "failed", "source_missing"
+        if code in ("PreconditionFailed", "412"):
+            return src_key, "copied", "destination_already_existed"
         return src_key, e
     except BotoCoreError as e:
         return src_key, e
@@ -434,7 +486,8 @@ def copy_one(s3, bucket: str, src_key: str, dst_key: str, size: int) -> tuple:
 def verify_one(s3, bucket: str, src_key: str, dst_key: str, size: int, etag: str) -> tuple:
     """Compare one copy with its source and return ``(src_key, status, message)``.
 
-    ``status`` is ``verified`` or ``failed``.
+    ``status`` is ``verified`` or ``failed``.  For ``verified`` the message is the destination's ETag, which the
+    delete step later requires the destination to still have.
     """
     try:
         src = s3.head_object(Bucket=bucket, Key=src_key, ChecksumMode="ENABLED")
@@ -446,12 +499,33 @@ def verify_one(s3, bucket: str, src_key: str, dst_key: str, size: int, etag: str
     except BotoCoreError as e:
         return src_key, e
     problem = compare_heads(src, dst, size, etag)
-    return (src_key, "failed", problem) if problem else (src_key, "verified", "")
+    return (src_key, "failed", problem) if problem else (src_key, "verified", dst.get("ETag", "").strip('"'))
 
 
 # ---------------------------------------------------------------------------
 # Phases
 # ---------------------------------------------------------------------------
+
+
+def bind_state_to_bucket(db: ExecDb, bucket: str) -> None:
+    """Tie a state file to the bucket it was started for, and refuse to use it with any other bucket.
+
+    A state file that predates this check has no bucket recorded; it is taken to belong to *bucket* and the
+    bucket is recorded from then on.
+
+    Raises:
+        MigrationStateError: if the state file was started for a different bucket.
+    """
+    stored = db.meta("bucket")
+    if stored is None:
+        if db.meta("plan_sha256") is not None:
+            log.warning("This state file does not record its bucket; taking it to belong to %s", bucket)
+        db.set_meta("bucket", bucket)
+    elif stored != bucket:
+        raise MigrationStateError(
+            f"This state file belongs to bucket {stored}, not {bucket}. Use the matching bucket, or a different "
+            f"--state file."
+        )
 
 
 def check_destinations_empty(session: boto3.Session, bucket: str, roots: Set[str]) -> None:
@@ -521,12 +595,8 @@ def run_verify_phase(session: boto3.Session, bucket: str, db: ExecDb, workers: i
         return verify_one(s3_client(session), bucket, key, dst, size, etag)
 
     def save(results: List[tuple]) -> None:
-        db.set_states(
-            [
-                (VERIFIED, None, k) if status == "verified" else (VERIFY_FAILED, message, k)
-                for k, status, message in results
-            ]
-        )
+        db.set_verified([(message, k) for k, status, message in results if status == "verified"])
+        db.set_states([(VERIFY_FAILED, message, k) for k, status, message in results if status != "verified"])
 
     run_batches(workers, next_batch, work, save, pending, "verify")
 
@@ -618,6 +688,7 @@ def main() -> int:
     try:
         fingerprint = file_sha256(args.plan)
         stored = db.meta("plan_sha256")
+        bind_state_to_bucket(db, args.bucket)
         if stored is None:
             log.info("Loading the plan into %s", args.state or f"{args.plan}.exec.db")
             roots = db.load_plan(args.plan)
@@ -631,6 +702,9 @@ def main() -> int:
 
         if args.retry_failed:
             log.info("Re-queued %d failed objects", db.retry_failed())
+        requeued = db.requeue_unrecorded_verifications()
+        if requeued:
+            log.info("Re-verifying %d multipart copies whose destination ETag was not recorded", requeued)
         if not db.has_progress() and not args.allow_existing_destinations:
             check_destinations_empty(session, args.bucket, set(json.loads(db.meta("destination_roots") or "[]")))
 

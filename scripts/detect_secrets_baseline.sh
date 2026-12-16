@@ -62,11 +62,13 @@ print('\n'.join(sorted(lines)))
         >/dev/null
 }
 
-if [ "$1" = "scan" ]; then
+MODE="${1:-}"
+
+if [ "$MODE" = "scan" ]; then
     $DETECT_SECRETS scan "${EXCLUDE_ARGS[@]}" > .secrets.baseline
     echo "Updated .secrets.baseline"
     echo "Next step: run 'scripts/detect_secrets_baseline.sh audit' to review and classify detected secrets."
-elif [ "$1" = "audit" ]; then
+elif [ "$MODE" = "audit" ]; then
     $DETECT_SECRETS audit .secrets.baseline
 else
     # Check 1: Fail if any secrets in the baseline have not been audited

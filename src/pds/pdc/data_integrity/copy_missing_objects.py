@@ -320,8 +320,10 @@ def _submit_restore(
 ) -> str:
     """Submit a RestoreObject request.  Returns new state: 'restoring' or 'ready'."""
     if dry_run:
+        # Nothing is requested in a dry run, so the object would never leave 'restoring' and
+        # the poll loop would wait forever. Mark it ready so _do_copy can describe the copy.
         log.debug("[DRY RUN] RestoreObject: s3://%s/%s", bucket, key)
-        return "restoring"
+        return "ready"
     s3 = _src_client(src_session)
     # Check current storage class first
     try:
