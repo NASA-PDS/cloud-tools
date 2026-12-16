@@ -746,7 +746,12 @@ def main() -> int:
     for src, state, error in failures:
         log.warning("%s: %s (%s)", state, src, error)
     db.close()
-    failed = sum(counts.get(s, (0, 0))[0] for s in (COPY_FAILED, VERIFY_FAILED))
+    # A request that failed without being recorded leaves its row pending (or copied, before verification);
+    # such a run is incomplete and must not look successful.
+    unfinished = (PENDING,) if args.phase == "copy" else (PENDING, COPIED)
+    failed = sum(counts.get(s, (0, 0))[0] for s in (COPY_FAILED, VERIFY_FAILED) + unfinished)
+    if failed:
+        log.warning("%d objects are failed or not finished; rerun the same command to retry them.", failed)
     log.info("Sources were not modified or deleted.")
     return 1 if failed else 0
 

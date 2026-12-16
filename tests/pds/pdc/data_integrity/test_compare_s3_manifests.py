@@ -106,3 +106,9 @@ def test_an_ambiguous_filename_and_size_match_is_not_confirmed(tmp_path, monkeyp
         tmp_path / "new.csv", [row("a/k1", value="crc1", etag="d1"), row("b/k1", value="crc2", etag="d2")]
     )
     assert run(tmp_path, monkeypatch, old, new) == 1
+
+
+def test_equal_checksum_values_of_different_algorithms_do_not_match(tmp_path, monkeypatch):
+    old = write_manifest(tmp_path / "old.csv", [row("k1", value="AAAA", algo="CRC32")])
+    new = write_manifest(tmp_path / "new.csv", [row("k1", value="AAAA", algo="CRC64NVME")])
+    assert run(tmp_path, monkeypatch, old, new) == 1

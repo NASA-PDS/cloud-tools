@@ -252,9 +252,11 @@ def _has_multipart_etag(row: Dict[str, str]) -> bool:
     return bool(etag and _MULTIPART_ETAG_RE.match(etag))
 
 
-def _signature(row: Dict[str, str]) -> Tuple[str, str, str]:
+def _signature(row: Dict[str, str]) -> Tuple[str, str, str, str]:
+    """Return ``(size, checksum_algorithm, checksum_type, checksum_value)``; values of different algorithms never match."""
     return (
         (row.get("size") or "").strip(),
+        (row.get("checksum_algorithm") or "").strip(),
         (row.get("checksum_type") or "").strip(),
         (row.get("checksum_value") or "").strip(),
     )
@@ -282,12 +284,13 @@ def _build_new_index(
         """
         CREATE TABLE new_sigs (
             size TEXT NOT NULL,
+            checksum_algorithm TEXT NOT NULL,
             checksum_type TEXT NOT NULL,
             checksum_value TEXT NOT NULL,
             cnt INTEGER NOT NULL DEFAULT 1,
             new_bucket TEXT NOT NULL DEFAULT '',
             new_key TEXT NOT NULL DEFAULT '',
-            PRIMARY KEY (size, checksum_type, checksum_value)
+            PRIMARY KEY (size, checksum_algorithm, checksum_type, checksum_value)
         )
         """
     )
@@ -324,9 +327,9 @@ def _build_new_index(
                 new_bucket = (row.get("bucket") or "").strip()
                 new_key = (row.get("key") or "").strip()
                 db.execute(
-                    "INSERT INTO new_sigs(size, checksum_type, checksum_value, new_bucket, new_key)"
-                    " VALUES (?,?,?,?,?)"
-                    " ON CONFLICT(size, checksum_type, checksum_value) DO UPDATE SET cnt = cnt + 1",
+                    "INSERT INTO new_sigs(size, checksum_algorithm, checksum_type, checksum_value, new_bucket, new_key)"
+                    " VALUES (?,?,?,?,?,?)"
+                    " ON CONFLICT(size, checksum_algorithm, checksum_type, checksum_value) DO UPDATE SET cnt = cnt + 1",
                     (*sig, new_bucket, new_key),
                 )
                 unique_sigs += 1
@@ -337,9 +340,9 @@ def _build_new_index(
                 size_val = sig[0]
                 if etag and size_val and not _MULTIPART_ETAG_RE.match(etag):
                     db.execute(
-                        "INSERT OR IGNORE INTO new_sigs(size, checksum_type, checksum_value, new_bucket, new_key)"
-                        " VALUES (?,?,?,?,?)",
-                        (size_val, "MD5", etag, new_bucket, new_key),
+                        "INSERT OR IGNORE INTO new_sigs(size, checksum_algorithm, checksum_type, checksum_value,"
+                        " new_bucket, new_key) VALUES (?,?,?,?,?,?)",
+                        (size_val, "S3CMD-MD5", "MD5", etag, new_bucket, new_key),
                     )
 
                 # Filename+size index: fallback for multipart-ETag objects whose
@@ -475,7 +478,7 @@ def main() -> int:
                 sig = _signature(row)
                 cur = db.execute(
                     "SELECT cnt, new_bucket, new_key FROM new_sigs"
-                    " WHERE size=? AND checksum_type=? AND checksum_value=?",
+                    " WHERE size=? AND checksum_algorithm=? AND checksum_type=? AND checksum_value=?",
                     sig,
                 )
                 hit = cur.fetchone()

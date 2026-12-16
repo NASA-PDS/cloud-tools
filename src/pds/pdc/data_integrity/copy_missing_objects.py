@@ -51,7 +51,8 @@ Optional
                                 --copy-only tomorrow to execute the copy phase
   --copy-only                   Skip restore submission and go straight to polling
                                 + copy; use after --restore-only has completed
-  --max-objects N               Stop after N objects (smoke test)
+  --max-objects N               Load at most N manifest rows in total (smoke test); rows already in the state DB
+                                are still processed
   --dry-run                     Print what would happen without making changes
 """
 from __future__ import annotations
@@ -138,7 +139,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Override the bucket column in every manifest row (use when combining files with different bucket names)",
     )
-    p.add_argument("--max-objects", type=int, default=None, help="Stop after N objects (smoke test)")
+    p.add_argument(
+        "--max-objects",
+        type=int,
+        default=None,
+        help="Load at most N manifest rows in total (smoke test); rows already in --state-db are still processed",
+    )
     p.add_argument("--dry-run", action="store_true", help="Print actions without executing them")
     p.add_argument(
         "--retry-errors",
@@ -313,6 +319,8 @@ def load_manifest(
     """
     inserted = 0
     for path in paths:
+        if max_objects and inserted >= max_objects:
+            break  # the limit counts rows across all manifests
         with open(path, newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             batch: List[Tuple] = []
