@@ -80,3 +80,19 @@ def test_a_missing_object_fails(tmp_path, monkeypatch):
     old = write_manifest(tmp_path / "old.csv", [row("k1", value="gone")])
     new = write_manifest(tmp_path / "new.csv", [row("k1")])
     assert run(tmp_path, monkeypatch, old, new) == 1
+
+
+def test_a_native_checksum_missing_from_new_is_not_rescued_by_a_filename_and_size_match(tmp_path, monkeypatch):
+    old = write_manifest(tmp_path / "old.csv", [row("dir/k1", value="gone", etag="abc-3")])
+    new = write_manifest(tmp_path / "new.csv", [row("dir/k1", value="other", etag="def")])
+    assert run(tmp_path, monkeypatch, old, new) == 1
+    with open(tmp_path / "missing.csv", newline="") as fh:
+        assert [r["key"] for r in csv.DictReader(fh)] == ["dir/k1"]
+
+
+def test_an_s3cmd_md5_with_a_multipart_etag_is_confirmed_by_filename_and_size(tmp_path, monkeypatch):
+    old = write_manifest(
+        tmp_path / "old.csv", [row("dir/k1", ctype="MD5", value="md5", etag="abc-3", algo="S3CMD-MD5")]
+    )
+    new = write_manifest(tmp_path / "new.csv", [row("other/k1", value="crc", etag="def")])
+    assert run(tmp_path, monkeypatch, old, new) == 0

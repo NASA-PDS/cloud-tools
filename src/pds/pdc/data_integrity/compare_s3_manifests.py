@@ -505,7 +505,9 @@ def main() -> int:
                     # exact filename (basename) + size as a last resort before
                     # declaring it missing. Identical filename + byte-count for large
                     # objects is strong circumstantial evidence of a successful copy.
-                    if _has_multipart_etag(row):
+                    # Only an S3CMD-MD5 can be unmatched for that reason; a native checksum (e.g. CRC64NVME)
+                    # that is absent from NEW means the object is missing, whatever its ETag looks like.
+                    if _has_multipart_etag(row) and (row.get("checksum_algorithm") or "").strip() == "S3CMD-MD5":
                         size_val = (row.get("size") or "").strip()
                         old_key = (row.get("key") or "").strip()
                         filename = old_key.rsplit("/", 1)[-1] if "/" in old_key else old_key

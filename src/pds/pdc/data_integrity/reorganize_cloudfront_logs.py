@@ -40,6 +40,7 @@ import logging
 import re
 import sys
 import threading
+from typing import Dict
 from typing import Iterator
 from typing import List
 from typing import Optional
@@ -125,31 +126,57 @@ def _dest_key(dest_prefix: str, year: str, month: str, day: str, filename: str) 
     return f"{dest_prefix.rstrip('/')}/year={year}/month={month}/day={day}/{filename}"
 
 
+_CHECKSUM_FIELDS = ("ChecksumCRC64NVME", "ChecksumSHA256", "ChecksumSHA1", "ChecksumCRC32C", "ChecksumCRC32")
+
+
+def _split_colliding(
+    candidates: List[Tuple[str, str, str, str, str]], dest_prefix: str
+) -> Tuple[List[Tuple[str, str, str, str, str]], Dict[str, List[str]]]:
+    """Separate candidates that map to a destination key of their own from those that share one.
+
+    The destination keeps only the file name, so two sources with the same name and date in different directories
+    map to one key.  Moving them would overwrite one copy and delete both sources, so none of them is moved.
+
+    Returns ``(unique_candidates, {destination_key: [source_keys]})`` for the colliding ones.
+    """
+    by_dst: Dict[str, List[str]] = {}
+    for src_key, year, month, day, filename in candidates:
+        by_dst.setdefault(_dest_key(dest_prefix, year, month, day, filename), []).append(src_key)
+    collisions = {dst: srcs for dst, srcs in by_dst.items() if len(srcs) > 1}
+    unique = [c for c in candidates if _dest_key(dest_prefix, c[1], c[2], c[3], c[4]) not in collisions]
+    return unique, collisions
+
+
 def _destination_matches_source(session: boto3.Session, bucket: str, src_key: str, dst_key: str) -> Optional[bool]:
     """Compare an existing destination with its source.
 
-    Returns None if nothing exists at *dst_key*, True if it is the same object as the source (same size and, where
-    both are single-part, the same ETag), and False if it is a different object.  A source that no longer exists
-    counts as a match when the destination exists: the move already finished.
+    Returns None if nothing exists at *dst_key*, True if it is provably the same object as the source, and False
+    otherwise.  A source that no longer exists counts as a match when the destination exists: the move already
+    finished.  Sameness needs equal sizes and an agreeing content hash: a stored checksum that both objects have,
+    or else equal single-part ETags.  Multipart ETags are not content hashes, so two multipart objects without a
+    shared checksum are treated as different and left for review.
     """
     s3 = _s3_client(session)
     try:
-        dst = s3.head_object(Bucket=bucket, Key=dst_key)
+        dst = s3.head_object(Bucket=bucket, Key=dst_key, ChecksumMode="ENABLED")
     except ClientError as e:
         if e.response["Error"]["Code"] in ("404", "NoSuchKey"):
             return None
         raise
     try:
-        src = s3.head_object(Bucket=bucket, Key=src_key)
+        src = s3.head_object(Bucket=bucket, Key=src_key, ChecksumMode="ENABLED")
     except ClientError as e:
         if e.response["Error"]["Code"] in ("404", "NoSuchKey"):
             return True
         raise
     if src["ContentLength"] != dst["ContentLength"]:
         return False
+    for field in _CHECKSUM_FIELDS:
+        if src.get(field) and dst.get(field):
+            return src[field] == dst[field]
     src_etag, dst_etag = src.get("ETag", "").strip('"'), dst.get("ETag", "").strip('"')
     if "-" in src_etag or "-" in dst_etag:
-        return True
+        return False
     return src_etag == dst_etag
 
 
@@ -246,9 +273,15 @@ def main() -> int:
 
     log.info("Found %d matching objects (%d skipped — no pattern match).", len(candidates), skipped_no_match)
 
+    candidates, collisions = _split_colliding(candidates, args.dest_prefix)
+    for dst, sources in sorted(collisions.items())[:10]:
+        log.error("Not moving %d objects that map to the same destination %s: %s", len(sources), dst, sources)
+    if collisions:
+        log.error("%d destination keys have more than one source; those objects were left in place.", len(collisions))
+
     if not candidates:
         log.info("Nothing to do.")
-        return 0
+        return 1 if collisions else 0
 
     # Move in parallel
     moved = 0
@@ -306,7 +339,7 @@ def main() -> int:
     log.info("Skipped (already in the destination layout): %d", skipped_in_place)
     log.info("Errors:  %d", errors)
 
-    return 1 if errors else 0
+    return 1 if errors or collisions else 0
 
 
 if __name__ == "__main__":

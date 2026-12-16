@@ -229,7 +229,7 @@ _FILE_NAME_RE = re.compile(r"<(?:[\w.-]+:)?file_name>\s*([^<]*?)\s*</(?:[\w.-]+:
 
 def parse_file_names(text: str) -> List[str]:
     """Return the data file names a PDS4 label lists in its ``<file_name>`` elements, without duplicates."""
-    return list(dict.fromkeys(name for name in _FILE_NAME_RE.findall(text) if name))
+    return list(dict.fromkeys(name.strip() for name in _FILE_NAME_RE.findall(text) if name.strip()))
 
 
 def label_key_candidates(obj: SourceObject) -> List[str]:

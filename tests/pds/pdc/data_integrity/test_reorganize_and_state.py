@@ -11,7 +11,7 @@ class FakeS3:
         self.objects = objects
         self.deleted = []
 
-    def head_object(self, Bucket, Key):
+    def head_object(self, Bucket, Key, ChecksumMode=None):
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
         return self.objects[Key]
@@ -49,6 +49,28 @@ def test_a_different_object_at_the_destination_does_not_match(s3):
     assert rcl._destination_matches_source(None, "b", "src", "dst") is False
 
 
+def test_multipart_objects_match_only_on_a_shared_checksum(s3):
+    s3.objects.update({"src": head(etag="a-3"), "dst": head(etag="b-3")})
+    assert rcl._destination_matches_source(None, "b", "src", "dst") is False  # sizes agree, nothing proves it
+    s3.objects["src"]["ChecksumCRC64NVME"] = s3.objects["dst"]["ChecksumCRC64NVME"] = "c1"
+    assert rcl._destination_matches_source(None, "b", "src", "dst") is True
+    s3.objects["dst"]["ChecksumCRC64NVME"] = "c2"
+    assert rcl._destination_matches_source(None, "b", "src", "dst") is False
+
+
+def test_sources_that_map_to_one_destination_are_all_left_in_place():
+    candidates = [
+        ("a/E1.2026-01-01-00.x.gz", "2026", "01", "01", "E1.2026-01-01-00.x.gz"),
+        ("b/E1.2026-01-01-00.x.gz", "2026", "01", "01", "E1.2026-01-01-00.x.gz"),
+        ("c/E2.2026-01-01-00.y.gz", "2026", "01", "01", "E2.2026-01-01-00.y.gz"),
+    ]
+    unique, collisions = rcl._split_colliding(candidates, "logs")
+    assert [c[0] for c in unique] == ["c/E2.2026-01-01-00.y.gz"]
+    assert collisions == {
+        "logs/year=2026/month=01/day=01/E1.2026-01-01-00.x.gz": ["a/E1.2026-01-01-00.x.gz", "b/E1.2026-01-01-00.x.gz"]
+    }
+
+
 def test_a_destination_whose_source_is_already_gone_counts_as_a_finished_move(s3):
     s3.objects["dst"] = head()
     assert rcl._destination_matches_source(None, "b", "src", "dst") is True
@@ -69,3 +91,14 @@ def test_the_copy_state_is_bound_to_its_destination():
     cmo.bind_state_to_destination(conn, config)
     with pytest.raises(cmo.StateConfigMismatchError):
         cmo.bind_state_to_destination(conn, {**config, "dest_bucket": "b"})
+
+
+def test_a_regenerated_manifest_with_a_changed_size_is_refused(tmp_path):
+    conn = cmo.init_db(":memory:")
+    manifest = tmp_path / "m.csv"
+    manifest.write_text("bucket,key,size\nb,k1,10\n")
+    assert cmo.load_manifest(conn, [str(manifest)], None) == 1
+    assert cmo.load_manifest(conn, [str(manifest)], None) == 1  # the same manifest again is fine
+    manifest.write_text("bucket,key,size\nb,k1,11\n")
+    with pytest.raises(cmo.ManifestConflictError):
+        cmo.load_manifest(conn, [str(manifest)], None)

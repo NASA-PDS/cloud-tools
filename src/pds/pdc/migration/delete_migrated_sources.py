@@ -17,6 +17,9 @@ What is deleted:
 
 Just before a source is deleted it is HEAD-ed, and it is deleted only if its size and ETag are still the ones in
 the plan.  A key that was overwritten after planning is never deleted, because its new content was not copied.
+A delete names the key, not a version, so nothing may write to the source keys while this step runs; an
+overwrite between the HEAD and the delete would be hidden behind a delete marker (and stay recoverable as a
+noncurrent version).
 
 It refuses to start unless every copy in the plan is verified (use ``--allow-partial`` to delete only the
 verified ones), and it refuses a plan that differs from the one the state file was started with or a bucket

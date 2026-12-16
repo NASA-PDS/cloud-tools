@@ -322,15 +322,37 @@ def load_manifest(
                 bucket = source_bucket_override or row["bucket"]
                 batch.append((bucket, row["key"], int(row.get("size") or 0)))
                 if len(batch) >= 10_000:
-                    conn.executemany("INSERT OR IGNORE INTO objects(bucket, key, size) VALUES (?,?,?)", batch)
-                    conn.commit()
+                    _insert_manifest_rows(conn, batch)
                     inserted += len(batch)
                     batch.clear()
             if batch:
-                conn.executemany("INSERT OR IGNORE INTO objects(bucket, key, size) VALUES (?,?,?)", batch)
-                conn.commit()
+                _insert_manifest_rows(conn, batch)
                 inserted += len(batch)
     return inserted
+
+
+class ManifestConflictError(ValueError):
+    """A manifest row describes an object differently from the row already in the resume database."""
+
+
+def _insert_manifest_rows(conn: sqlite3.Connection, rows: List[Tuple]) -> None:
+    """Insert rows that are not in the DB yet, and refuse a row whose size differs from the stored one.
+
+    A key already in the DB keeps its state.  If a regenerated manifest gives it another size, the object changed
+    and the stored state (possibly ``done``) no longer describes it.
+
+    Raises:
+        ManifestConflictError: if a row's size differs from the size stored for the same bucket and key.
+    """
+    for bucket, key, size in rows:
+        stored = conn.execute("SELECT size FROM objects WHERE bucket=? AND key=?", (bucket, key)).fetchone()
+        if stored is not None and stored[0] != size:
+            raise ManifestConflictError(
+                f"s3://{bucket}/{key} is {size} bytes in the manifest but {stored[0]} bytes in the state DB. "
+                f"Use a new --state-db for a new manifest."
+            )
+    conn.executemany("INSERT OR IGNORE INTO objects(bucket, key, size) VALUES (?,?,?)", rows)
+    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -600,7 +622,12 @@ def main() -> int:
         conn.commit()
 
     # Load manifest, inserting rows that aren't already in the DB
-    loaded = load_manifest(conn, args.manifest, args.max_objects, args.source_bucket)
+    try:
+        loaded = load_manifest(conn, args.manifest, args.max_objects, args.source_bucket)
+    except ManifestConflictError as e:
+        log.error("%s", e)
+        conn.close()
+        return 1
     log.info("Loaded %d new rows from manifest into state DB.", loaded)
 
     counts = _state_counts(conn)
