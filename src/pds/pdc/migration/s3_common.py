@@ -8,12 +8,12 @@ import time
 from typing import Callable
 from typing import Iterator
 from typing import List
+from typing import Tuple
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
-
 from pds.pdc.migration.errors import MigrationStoppedError
 
 log = logging.getLogger(__name__)
@@ -27,6 +27,8 @@ AWS_ERRORS = (ClientError, BotoCoreError)
 MAX_CONSECUTIVE_FAILURES = 500
 # Objects processed (and saved) per batch.
 BATCH_SIZE = 5000
+# Passes over the pending keys; isolated failures are retried on each, and any left after the last stop the run.
+MAX_PASSES = 3
 # After an outage is detected, probe this often for up to this long before stopping (resumable either way).
 RECOVERY_PROBE_SECONDS = 30
 RECOVERY_WAIT_SECONDS = 900
@@ -162,46 +164,78 @@ def run_batches(
     Raises:
         MigrationStoppedError: if requests keep failing (network, credentials) after progress has been saved.
     """
-    after = ""
-    done = failures = consecutive = 0
+    done = failures = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        while True:
-            keys = next_batch(after, BATCH_SIZE)
-            if not keys:
-                break
-            after = keys[-1]
-            good: List[tuple] = []
-            outage = None
-            futures = [pool.submit(work, key) for key in keys]
-            unread: List[concurrent.futures.Future] = []
-            for position, future in enumerate(futures):
-                result = future.result()
-                if isinstance(result[1], AWS_ERRORS):
-                    failures += 1
-                    consecutive += 1
-                    if failures <= 20:
-                        log.warning("%s failed for %s: %s", what, result[0], result[1])
-                    if consecutive >= MAX_CONSECUTIVE_FAILURES:
-                        outage = result
-                        unread = futures[position + 1 :]
-                        break
-                else:
-                    consecutive = 0
-                    good.append(result)
-            # No task may still be running when the next batch rebuilds the state the tasks read.
-            for later in unread:
-                if not later.cancel():
-                    late = later.result()
-                    if not isinstance(late[1], AWS_ERRORS):
-                        good.append(late)
-            save(good)
-            if outage is not None:
-                wait_for_recovery(lambda key=outage[0]: work(key), outage[1])
+        for attempt in range(1, MAX_PASSES + 1):
+            pass_failures, done = _run_pass(pool, next_batch, work, save, total, what, done)
+            failures += pass_failures
+            if not pass_failures:
+                return
+            if attempt < MAX_PASSES:
+                log.warning(
+                    "  %d %s requests failed; retrying them (pass %d of %d)",
+                    pass_failures,
+                    what,
+                    attempt + 1,
+                    MAX_PASSES,
+                )
+    raise MigrationStoppedError(
+        f"{pass_failures} {what} requests still failing after {MAX_PASSES} passes ({failures} failures in all). "
+        f"Rerun the same command to retry what is left."
+    )
+
+
+def _run_pass(
+    pool: concurrent.futures.ThreadPoolExecutor,
+    next_batch: Callable[[str, int], List[str]],
+    work: Callable[[str], tuple],
+    save: Callable[[List[tuple]], None],
+    total: int,
+    what: str,
+    done: int,
+) -> Tuple[int, int]:
+    """Walk every pending key once; return ``(failures in this pass, updated done count)``."""
+    after = ""
+    failures = consecutive = 0
+    while True:
+        keys = next_batch(after, BATCH_SIZE)
+        if not keys:
+            break
+        after = keys[-1]
+        good: List[tuple] = []
+        outage = None
+        batch_failures = 0
+        futures = [pool.submit(work, key) for key in keys]
+        unread: List[concurrent.futures.Future] = []
+        for position, future in enumerate(futures):
+            result = future.result()
+            if isinstance(result[1], AWS_ERRORS):
+                failures += 1
+                batch_failures += 1
+                consecutive += 1
+                if failures <= 20:
+                    log.warning("%s failed for %s: %s", what, result[0], result[1])
+                if consecutive >= MAX_CONSECUTIVE_FAILURES:
+                    outage = result
+                    unread = futures[position + 1 :]
+                    break
+            else:
                 consecutive = 0
-                after = ""  # go back for the keys that failed during the outage
-                continue
-            previous, done = done, done + len(good)
-            if done // 50000 != previous // 50000:
-                log.info("    %s progress: %d/%d (%d failed so far)", what, done, total, failures)
-    if failures:
-        log.warning("  %d %s requests failed; rerun the same command to retry what is left", failures, what)
+                good.append(result)
+        # No task may still be running when the next batch rebuilds the state the tasks read.
+        for later in unread:
+            if not later.cancel():
+                late = later.result()
+                if not isinstance(late[1], AWS_ERRORS):
+                    good.append(late)
+        save(good)
+        if outage is not None:
+            wait_for_recovery(lambda key=outage[0]: work(key), outage[1])
+            consecutive = 0
+            failures -= batch_failures  # this batch's keys are read again below
+            after = ""
+            continue
+        previous, done = done, done + len(good)
+        if done // 50000 != previous // 50000:
+            log.info("    %s progress: %d/%d (%d failed this pass)", what, done, total, failures)
+    return failures, done

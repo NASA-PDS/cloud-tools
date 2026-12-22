@@ -56,9 +56,7 @@ _BOTO_CONFIG = Config(retries={"max_attempts": 10, "mode": "standard"})
 
 # Matches: <dist-id>.<YYYY>-<MM>-<DD>-<HH>.<unique>.gz
 # Captures year, month, day from the date portion of the key.
-_LOG_RE = re.compile(
-    r"^(?P<filename>[^/]+\.(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})-\d{2}\.[0-9a-f]+\.gz)$"
-)
+_LOG_RE = re.compile(r"^(?P<filename>[^/]+\.(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})-\d{2}\.[0-9a-f]+\.gz)$")
 
 _thread_local = threading.local()
 
@@ -66,6 +64,7 @@ _thread_local = threading.local()
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
 
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
@@ -89,7 +88,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--workers", type=int, default=16, help="Parallel move threads (default: 16)")
     p.add_argument("--max-objects", type=int, default=None, help="Stop after N objects (smoke test)")
     p.add_argument("--dry-run", action="store_true", help="Print actions without making any changes")
-    p.add_argument("--overwrite", action="store_true", help="Overwrite destination if it already exists (default: skip)")
+    p.add_argument(
+        "--overwrite", action="store_true", help="Overwrite destination if it already exists (default: skip)"
+    )
     p.add_argument(
         "--log-level",
         default="INFO",
@@ -102,6 +103,7 @@ def parse_args() -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 # S3 helpers
 # ---------------------------------------------------------------------------
+
 
 def _s3_client(session: boto3.Session):
     """Return a thread-local S3 client."""
@@ -153,7 +155,7 @@ def _destination_matches_source(session: boto3.Session, bucket: str, src_key: st
     Returns None if nothing exists at *dst_key*, True if it is provably the same object as the source, and False
     otherwise.  A source that no longer exists counts as a match when the destination exists: the move already
     finished.  Sameness needs equal sizes and an agreeing content hash: a stored checksum that both objects have,
-    or else equal single-part ETags.  Multipart ETags are not content hashes, so two multipart objects without a
+    or else equal single-part ETags.  Every shared checksum must agree.  Multipart ETags are not content hashes, so two multipart objects without a
     shared checksum are treated as different and left for review.
     """
     s3 = _s3_client(session)
@@ -171,9 +173,11 @@ def _destination_matches_source(session: boto3.Session, bucket: str, src_key: st
         raise
     if src["ContentLength"] != dst["ContentLength"]:
         return False
-    for field in _CHECKSUM_FIELDS:
-        if src.get(field) and dst.get(field):
-            return src[field] == dst[field]
+    shared = [f for f in _CHECKSUM_FIELDS if src.get(f) and dst.get(f)]
+    if any(src[f] != dst[f] for f in shared):
+        return False
+    if shared:
+        return True
     src_etag, dst_etag = src.get("ETag", "").strip('"'), dst.get("ETag", "").strip('"')
     if "-" in src_etag or "-" in dst_etag:
         return False
@@ -195,32 +199,48 @@ def _move_object(
     src_key: str,
     dst_key: str,
     dry_run: bool,
-) -> None:
-    """Copy *src_key* to *dst_key* then delete the source."""
+    overwrite: bool = True,
+) -> bool:
+    """Copy *src_key* to *dst_key* then delete the source.
+
+    Without *overwrite* the copy is conditional (``If-None-Match: *``), so an object created at the destination
+    after the caller's check is never replaced.
+
+    Returns True if the object was moved, False if the destination appeared first and nothing was changed.
+    """
     if dry_run:
         log.info("[DRY RUN] s3://%s/%s  ->  s3://%s/%s", bucket, src_key, bucket, dst_key)
-        return
+        return True
 
     s3 = _s3_client(session)
 
     # Copy
-    s3.copy_object(
-        Bucket=bucket,
-        Key=dst_key,
-        CopySource={"Bucket": bucket, "Key": src_key},
-        MetadataDirective="COPY",
-        TaggingDirective="COPY",
-    )
+    extra = {} if overwrite else {"IfNoneMatch": "*"}
+    try:
+        s3.copy_object(
+            Bucket=bucket,
+            Key=dst_key,
+            CopySource={"Bucket": bucket, "Key": src_key},
+            MetadataDirective="COPY",
+            TaggingDirective="COPY",
+            **extra,
+        )
+    except ClientError as e:
+        if not overwrite and e.response["Error"]["Code"] in ("PreconditionFailed", "412"):
+            return False
+        raise
     log.debug("Copied  s3://%s/%s  ->  s3://%s/%s", bucket, src_key, bucket, dst_key)
 
     # Delete source only after successful copy
     s3.delete_object(Bucket=bucket, Key=src_key)
     log.debug("Deleted s3://%s/%s", bucket, src_key)
+    return True
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
 
 def _configure_logging(level: str) -> None:
     logging.basicConfig(
@@ -320,7 +340,16 @@ def main() -> int:
                         moved += 1
                     return
 
-            _move_object(session, args.bucket, src_key, dst_key, args.dry_run)
+            if not _move_object(session, args.bucket, src_key, dst_key, args.dry_run, args.overwrite):
+                # Another writer created the destination after the check above: decide again, delete nothing blindly.
+                if _destination_matches_source(session, args.bucket, src_key, dst_key):
+                    _delete_source(session, args.bucket, src_key, args.dry_run)
+                    with lock:
+                        moved += 1
+                else:
+                    with lock:
+                        skipped_exists += 1
+                return
 
             with lock:
                 moved += 1

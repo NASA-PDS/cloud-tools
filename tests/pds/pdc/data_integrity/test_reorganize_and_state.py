@@ -1,7 +1,6 @@
 """Tests for the CloudFront log reorganizer and the copy tool's state binding (no AWS access)."""
 import pytest
 from botocore.exceptions import ClientError
-
 from pds.pdc.data_integrity import copy_missing_objects as cmo
 from pds.pdc.data_integrity import reorganize_cloudfront_logs as rcl
 
@@ -107,3 +106,21 @@ def test_a_regenerated_manifest_with_a_changed_size_is_refused(tmp_path):
 def test_only_flat_log_keys_match():
     assert rcl._LOG_RE.match("E1ABC.2026-05-01-03.deadbeef.gz")
     assert rcl._LOG_RE.match("other/app/E1ABC.2026-05-01-03.deadbeef.gz") is None
+
+
+def test_every_shared_checksum_must_agree(s3):
+    s3.objects.update({"src": head(), "dst": head()})
+    s3.objects["src"].update(ChecksumCRC64NVME="c1", ChecksumSHA256="s1")
+    s3.objects["dst"].update(ChecksumCRC64NVME="c1", ChecksumSHA256="s2")
+    assert rcl._destination_matches_source(None, "b", "src", "dst") is False
+
+
+def test_a_conditional_copy_that_loses_the_race_changes_nothing(s3):
+    def copy_object(**kwargs):
+        assert kwargs["IfNoneMatch"] == "*"
+        raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "CopyObject")
+
+    s3.copy_object = copy_object
+    s3.objects["src"] = head()
+    assert rcl._move_object(None, "b", "src", "dst", dry_run=False, overwrite=False) is False
+    assert s3.deleted == []
