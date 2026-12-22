@@ -4,7 +4,6 @@ import io
 
 import pytest
 from botocore.exceptions import ClientError
-
 from pds.pdc.migration import delete_migrated_sources as dm
 from pds.pdc.migration import execute_prefix_migration as ex
 from pds.pdc.migration.errors import MigrationStateError

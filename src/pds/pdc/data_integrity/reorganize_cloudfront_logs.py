@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reorganize CloudFront log files in S3 from flat to date-partitioned layout.
+r"""Reorganize CloudFront log files in S3 from flat to date-partitioned layout.
 
 Moves objects matching the CloudFront log naming pattern:
 
@@ -155,7 +155,8 @@ def _destination_matches_source(session: boto3.Session, bucket: str, src_key: st
     Returns None if nothing exists at *dst_key*, True if it is provably the same object as the source, and False
     otherwise.  A source that no longer exists counts as a match when the destination exists: the move already
     finished.  Sameness needs equal sizes and an agreeing content hash: a stored checksum that both objects have,
-    or else equal single-part ETags.  Every shared checksum must agree.  Multipart ETags are not content hashes, so two multipart objects without a
+    or else equal single-part ETags.  Every shared checksum must agree.
+    Multipart ETags are not content hashes, so two multipart objects without a
     shared checksum are treated as different and left for review.
     """
     s3 = _s3_client(session)

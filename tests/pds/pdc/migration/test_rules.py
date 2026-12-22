@@ -1,6 +1,5 @@
 """Tests for the PDS4 prefix migration naming rules."""
 import pytest
-
 from pds.pdc.migration.errors import MigrationPlanError
 from pds.pdc.migration.rules import classify_prefix
 from pds.pdc.migration.rules import destination_key
@@ -37,7 +36,15 @@ def test_family_members(name, family, order):
 
 @pytest.mark.parametrize(
     "name",
-    ["messmas_1001v16", "messmas_2101v1", "vo_3001", "vo_3002", "InSight_vortex_bundle", "insight_edl_bundle", "Huygens"],
+    [
+        "messmas_1001v16",
+        "messmas_2101v1",
+        "vo_3001",
+        "vo_3002",
+        "InSight_vortex_bundle",
+        "insight_edl_bundle",
+        "Huygens",
+    ],
 )
 def test_standalone_prefixes_are_never_split(name):
     m = classify_prefix(name)

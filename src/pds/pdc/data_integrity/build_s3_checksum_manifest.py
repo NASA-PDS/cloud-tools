@@ -462,9 +462,7 @@ def main() -> int:
                             write_row(fut)
                             del pending[fut]
 
-                        pending[
-                            executor.submit(process_object, session, args.bucket, key, obj.get("Size", ""))
-                        ] = None
+                        pending[executor.submit(process_object, session, args.bucket, key, obj.get("Size", ""))] = None
                         submitted += 1
 
                         if submitted == 1:

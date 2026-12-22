@@ -2,7 +2,6 @@
 import csv
 
 import pytest
-
 from pds.pdc.data_integrity import compare_s3_manifests as cm
 
 HEADER = ["bucket", "key", "size", "checksum_algorithm", "checksum_type", "checksum_value", "etag"]

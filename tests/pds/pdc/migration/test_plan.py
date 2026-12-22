@@ -3,7 +3,6 @@ from collections import defaultdict
 
 import pytest
 from botocore.exceptions import ClientError
-
 from pds.pdc.migration import s3_common
 from pds.pdc.migration.errors import LabelUnreadError
 from pds.pdc.migration.errors import MigrationPlanError
@@ -29,8 +28,8 @@ from pds.pdc.migration.plan_prefix_migration import PlanDb
 from pds.pdc.migration.plan_prefix_migration import RENAME
 from pds.pdc.migration.plan_prefix_migration import REVIEW
 from pds.pdc.migration.plan_prefix_migration import route_object
-from pds.pdc.migration.plan_prefix_migration import select_families
 from pds.pdc.migration.plan_prefix_migration import same_content
+from pds.pdc.migration.plan_prefix_migration import select_families
 from pds.pdc.migration.plan_prefix_migration import SourceObject
 from pds.pdc.migration.plan_prefix_migration import SUPERSEDE
 from pds.pdc.migration.plan_prefix_migration import WINNER_MTIME
@@ -40,9 +39,10 @@ from pds.pdc.migration.rules import split_source_key
 from pds.pdc.migration.s3_common import wait_for_recovery
 
 
-def make(
-    key, size=10, mtime=None, md5=None, crc=None, etag=None, modified="2025-01-01T00:00:00+00:00", etag_ok=True
-):
+SAMPLE_MD5 = "0123456789abcdef0123456789abcdef"  # pragma: allowlist secret
+
+
+def make(key, size=10, mtime=None, md5=None, crc=None, etag=None, modified="2025-01-01T00:00:00+00:00", etag_ok=True):
     top, rel = split_source_key(key)
     return SourceObject(
         key=key,
@@ -81,17 +81,24 @@ def by_src(rows):
 
 
 def test_parse_s3cmd_attrs():
-    attrs = parse_s3cmd_attrs("uid:1000/gname:pds/mtime:1456789012/md5:0123456789abcdef0123456789abcdef")
+    attrs = parse_s3cmd_attrs(f"uid:1000/gname:pds/mtime:1456789012/md5:{SAMPLE_MD5}")
     assert attrs["mtime"] == "1456789012"
-    assert attrs["md5"] == "0123456789abcdef0123456789abcdef"
+    assert attrs["md5"] == SAMPLE_MD5
     assert parse_s3cmd_attrs(None) == {}
 
 
 def test_apply_head():
     obj = make("PDS4/MAVEN/a")
-    head = {"Metadata": {"s3cmd-attrs": "mtime:1456789012/md5:0123456789abcdef0123456789abcdef"}, "ChecksumCRC64NVME": "AAA="}
+    head = {
+        "Metadata": {"s3cmd-attrs": f"mtime:1456789012/md5:{SAMPLE_MD5}"},
+        "ChecksumCRC64NVME": "AAA=",
+    }
     apply_head(obj, head)
-    assert (obj.mtime, obj.md5, obj.crc64nvme) == (1456789012, "0123456789abcdef0123456789abcdef", "AAA=")
+    assert (obj.mtime, obj.md5, obj.crc64nvme) == (
+        1456789012,
+        SAMPLE_MD5,
+        "AAA=",
+    )
 
 
 def test_apply_head_with_no_metadata():
@@ -144,7 +151,10 @@ def test_newest_mtime_keeps_the_plain_name_and_older_versions_are_renamed_beside
     assert collisions == 1
     assert (got["PDS4/MAVEN11/a/f.xml"].action, got["PDS4/MAVEN11/a/f.xml"].dst_key) == (MOVE, "pds4/MAVEN/a/f.xml")
     assert (got["PDS4/MAVEN/a/f.xml"].action, got["PDS4/MAVEN/a/f.xml"].dst_key) == (RENAME, "pds4/MAVEN/a/f_v0.0.xml")
-    assert (got["PDS4/MAVEN43/a/f.xml"].action, got["PDS4/MAVEN43/a/f.xml"].dst_key) == (RENAME, "pds4/MAVEN/a/f_v43.0.xml")
+    assert (got["PDS4/MAVEN43/a/f.xml"].action, got["PDS4/MAVEN43/a/f.xml"].dst_key) == (
+        RENAME,
+        "pds4/MAVEN/a/f_v43.0.xml",
+    )
 
 
 def test_prefix_number_rule_ignores_mtime():
@@ -224,7 +234,9 @@ def test_junk_and_garbage_are_routed_before_collision_handling():
 
 def test_garbage_identical_to_kept_content_is_dropped():
     obj = make("PDS4/MAVEN13/ngims_bundleD13/x.csv")
-    row = plan_non_merge(obj, GARBAGE, "potential-garbage/MAVEN13/ngims_bundleD13/x.csv", "PDS4/MAVEN42/ngims_bundle/x.csv")
+    row = plan_non_merge(
+        obj, GARBAGE, "potential-garbage/MAVEN13/ngims_bundleD13/x.csv", "PDS4/MAVEN42/ngims_bundle/x.csv"
+    )
     assert row.action == DROP
     assert row.reference_key == "PDS4/MAVEN42/ngims_bundle/x.csv"
 
@@ -573,14 +585,19 @@ def test_non_merge_objects_carry_their_stored_hashes():
     db = PlanDb(":memory:")
     db.insert_objects([make("PDS4/MAVEN11/.DS_Store")])
     db.save_heads([("PDS4/MAVEN11/.DS_Store", 5, "md5v", "crcv", True)])
-    (obj, _, _), = list(db.iter_non_merge())
+    ((obj, _, _),) = list(db.iter_non_merge())
     assert (obj.mtime, obj.md5, obj.crc64nvme, obj.etag_ok) == (5, "md5v", "crcv", True)
 
 
 def test_db_streams_groups_and_non_merge_objects():
     db = PlanDb(":memory:")
     db.insert_objects(
-        [make("PDS4/MAVEN/a/f.xml"), make("PDS4/MAVEN11/a/f.xml"), make("PDS4/MAVEN11/a/g.xml"), make("PDS4/MAVEN11/.DS_Store")]
+        [
+            make("PDS4/MAVEN/a/f.xml"),
+            make("PDS4/MAVEN11/a/f.xml"),
+            make("PDS4/MAVEN11/a/g.xml"),
+            make("PDS4/MAVEN11/.DS_Store"),
+        ]
     )
     groups = {dst: members for dst, members in db.iter_merge_groups()}
     assert sorted(groups) == ["pds4/MAVEN/a/f.xml", "pds4/MAVEN/a/g.xml"]
@@ -647,7 +664,8 @@ def test_an_etag_not_confirmed_as_a_content_hash_does_not_make_objects_identical
         make("PDS4/MAVEN/f", etag="x", crc="c", etag_ok=False), make("PDS4/MAVEN11/f", etag="y", crc="c", etag_ok=False)
     )
     assert not same_content(
-        make("PDS4/MAVEN/f", etag="x", crc="c1", etag_ok=False), make("PDS4/MAVEN11/f", etag="x", crc="c2", etag_ok=False)
+        make("PDS4/MAVEN/f", etag="x", crc="c1", etag_ok=False),
+        make("PDS4/MAVEN11/f", etag="x", crc="c2", etag_ok=False),
     )
 
 
@@ -662,7 +680,9 @@ def test_unconfirmed_etags_of_a_colliding_pair_are_flagged_for_a_HEAD_and_for_ra
             make("PDS4/MAVEN/a/solo.xml"),
         ]
     )
-    assert db.mark_check_etag() == 2  # the single-part pair; a multipart ETag is never a hash, a lone object has no twin
+    assert (
+        db.mark_check_etag() == 2
+    )  # the single-part pair; a multipart ETag is never a hash, a lone object has no twin
     assert db.next_head_batch("", 10, "check_etag") == ["PDS4/MAVEN/a/same.xml", "PDS4/MAVEN11/a/same.xml"]
     db.save_heads([(k, None, None, None, False) for k in db.next_head_batch("", 10, "check_etag")])  # SSE-KMS
     assert db.pending_head_count("check_etag") == 0
@@ -737,7 +757,11 @@ def test_a_superseded_key_used_by_another_source_prefix_holds_the_older_version_
     older = make("PDS4/MAVEN/a/f.xml", mtime=1, crc="c1")
     newer = make("PDS4/MAVEN11/a/f.xml", mtime=2, crc="c2")
     rows = plan_group(
-        "pds4/MAVEN/a/f.xml", [older, newer], WINNER_MTIME, lambda d: d == "pds4/superseded/MAVEN/a/f.xml", lambda o: None
+        "pds4/MAVEN/a/f.xml",
+        [older, newer],
+        WINNER_MTIME,
+        lambda d: d == "pds4/superseded/MAVEN/a/f.xml",
+        lambda o: None,
     )
     got = by_src(rows)
     assert got["PDS4/MAVEN11/a/f.xml"].action == MOVE

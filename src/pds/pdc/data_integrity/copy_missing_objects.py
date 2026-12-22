@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy S3 objects from a manifest CSV to a destination bucket.
+r"""Copy S3 objects from a manifest CSV to a destination bucket.
 
 Handles Glacier restoration and multipart copy for large files.  The script is
 fully resumable: all per-object state is tracked in a SQLite database so a
@@ -62,6 +62,7 @@ import concurrent.futures
 import csv
 import json
 import logging
+import resource
 import sqlite3
 import sys
 import threading
@@ -70,8 +71,6 @@ from typing import Dict
 from typing import List
 from typing import Optional
 from typing import Tuple
-
-import resource
 
 import boto3
 from botocore.config import Config
@@ -82,8 +81,8 @@ log = logging.getLogger(__name__)
 
 _GLACIER_RESTORE_CLASSES = {"GLACIER", "DEEP_ARCHIVE"}
 _GLACIER_ALL_CLASSES = {"GLACIER", "DEEP_ARCHIVE", "GLACIER_IR"}
-_DEFAULT_MULTIPART_THRESHOLD = 500 * 1024 * 1024   # 500 MiB
-_DEFAULT_PART_SIZE = 256 * 1024 * 1024              # 256 MiB
+_DEFAULT_MULTIPART_THRESHOLD = 500 * 1024 * 1024  # 500 MiB
+_DEFAULT_PART_SIZE = 256 * 1024 * 1024  # 256 MiB
 _BOTO_CONFIG = Config(retries={"max_attempts": 10, "mode": "standard"})
 
 _thread_local = threading.local()
@@ -93,13 +92,16 @@ _thread_local = threading.local()
 # CLI
 # ---------------------------------------------------------------------------
 
+
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     p = argparse.ArgumentParser(
         description="Copy S3 objects from a manifest CSV to a destination bucket.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--manifest", required=True, nargs="+", help="Input CSV(s) (missing_in_new.csv format; accepts multiple files)")
+    p.add_argument(
+        "--manifest", required=True, nargs="+", help="Input CSV(s) (missing_in_new.csv format; accepts multiple files)"
+    )
     p.add_argument("--dest-bucket", required=True, help="Destination S3 bucket name")
     p.add_argument("--dest-region", required=True, help="Destination bucket AWS region")
     p.add_argument("--source-profile", default=None, help="AWS profile for the source bucket")
@@ -181,6 +183,7 @@ def parse_args() -> argparse.Namespace:
 # Session / client helpers
 # ---------------------------------------------------------------------------
 
+
 def _build_session(profile: Optional[str], region: Optional[str]) -> boto3.Session:
     kwargs: Dict = {}
     if profile:
@@ -208,6 +211,7 @@ def _dst_client(dst_session: boto3.Session):
 # ---------------------------------------------------------------------------
 # SQLite state DB
 # ---------------------------------------------------------------------------
+
 
 def init_db(path: str) -> sqlite3.Connection:
     """Create or open the resume state database."""
@@ -257,7 +261,9 @@ def bind_state_to_destination(conn: sqlite3.Connection, config: Dict[str, str]) 
         )
 
 
-def _set_state(conn: sqlite3.Connection, lock: threading.Lock, bucket: str, key: str, state: str, error: str = "") -> None:
+def _set_state(
+    conn: sqlite3.Connection, lock: threading.Lock, bucket: str, key: str, state: str, error: str = ""
+) -> None:
     with lock:
         conn.execute(
             "UPDATE objects SET state=?, error=? WHERE bucket=? AND key=?",
@@ -303,6 +309,7 @@ def _start_status_ticker(conn: sqlite3.Connection, interval: int, stop_evt: thre
 # ---------------------------------------------------------------------------
 # Manifest loading
 # ---------------------------------------------------------------------------
+
 
 def load_manifest(
     conn: sqlite3.Connection,
@@ -366,6 +373,7 @@ def _insert_manifest_rows(conn: sqlite3.Connection, rows: List[Tuple]) -> None:
 # ---------------------------------------------------------------------------
 # Glacier restore helpers
 # ---------------------------------------------------------------------------
+
 
 def _submit_restore(
     src_session: boto3.Session,
@@ -434,6 +442,7 @@ def _check_restore_status(src_session: boto3.Session, bucket: str, key: str) -> 
 # ---------------------------------------------------------------------------
 # Copy helpers
 # ---------------------------------------------------------------------------
+
 
 def _copy_simple(
     dst_session: boto3.Session,
@@ -540,10 +549,20 @@ def _do_copy(
     size_mib = size / 1024 / 1024
     if dry_run:
         method = "multipart" if size > threshold else "simple"
-        log.debug("[DRY RUN] copy(%s) s3://%s/%s -> s3://%s/%s (%.1f MiB)", method, src_bucket, src_key, dst_bucket, dst_key, size_mib)
+        log.debug(
+            "[DRY RUN] copy(%s) s3://%s/%s -> s3://%s/%s (%.1f MiB)",
+            method,
+            src_bucket,
+            src_key,
+            dst_bucket,
+            dst_key,
+            size_mib,
+        )
         return
     if size > threshold:
-        _copy_multipart(src_session, dst_session, src_bucket, src_key, dst_bucket, dst_key, size, part_size, storage_class)
+        _copy_multipart(
+            src_session, dst_session, src_bucket, src_key, dst_bucket, dst_key, size, part_size, storage_class
+        )
     else:
         _copy_simple(dst_session, src_bucket, src_key, dst_bucket, dst_key, storage_class)
 
@@ -551,6 +570,7 @@ def _do_copy(
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
 
 def _configure_logging(level: str, log_file: Optional[str]) -> None:
     fmt = "%(asctime)s %(levelname)-8s %(message)s"
@@ -643,7 +663,9 @@ def main() -> int:
     if any(counts.values()):
         log.info("Prior run state (from %s): %s", args.state_db, counts)
         if prior_errors:
-            log.info("  (%d objects in 'error' state from a previous run — use --retry-errors to retry them)", prior_errors)
+            log.info(
+                "  (%d objects in 'error' state from a previous run — use --retry-errors to retry them)", prior_errors
+            )
     else:
         log.info("State DB is empty — starting fresh.")
 
@@ -666,7 +688,9 @@ def main() -> int:
         _start_status_ticker(conn, args.status_interval, stop_ticker)
         log.info("Status ticker started (every %ds). Use --status-interval 0 to disable.", args.status_interval)
 
-    pending = conn.execute("SELECT bucket, key FROM objects WHERE state='pending'").fetchall() if not args.copy_only else []
+    pending = (
+        conn.execute("SELECT bucket, key FROM objects WHERE state='pending'").fetchall() if not args.copy_only else []
+    )
     error_count_p1 = 0
     if pending:
         log.info("Phase 1: submitting restore requests for %d objects...", len(pending))
@@ -676,7 +700,9 @@ def main() -> int:
         def _submit_one(row: Tuple[str, str]) -> Tuple[str, str, str, str]:
             bucket, key = row
             try:
-                new_state = _submit_restore(src_session, bucket, key, args.restore_tier, args.restore_days, args.dry_run)
+                new_state = _submit_restore(
+                    src_session, bucket, key, args.restore_tier, args.restore_days, args.dry_run
+                )
                 return bucket, key, new_state, ""
             except Exception as e:
                 return bucket, key, "error", str(e)
@@ -696,19 +722,34 @@ def main() -> int:
                 if submitted_total in {1, 10, 100} or (submitted_total > 0 and submitted_total % 1000 == 0):
                     log.info(
                         "Phase 1 progress: %d processed (%d immediate, %d restoring, %d errors)",
-                        submitted_total, ready_direct, submitted, error_count_p1,
+                        submitted_total,
+                        ready_direct,
+                        submitted,
+                        error_count_p1,
                     )
 
-        log.info("Phase 1 complete: %d restore requests submitted, %d immediately ready, %d errors", submitted, ready_direct, error_count_p1)
+        log.info(
+            "Phase 1 complete: %d restore requests submitted, %d immediately ready, %d errors",
+            submitted,
+            ready_direct,
+            error_count_p1,
+        )
 
     if args.restore_only:
         c = _state_counts(conn)
         new_errors = error_count_p1 if pending else 0
         total_errors = c.get("error", 0)
         log.info("--restore-only: exiting after restore submission.")
-        log.info("  Restoring:    %d  (objects awaiting Glacier restore — will be copied next run)", c.get("restoring", 0))
+        log.info(
+            "  Restoring:    %d  (objects awaiting Glacier restore — will be copied next run)", c.get("restoring", 0)
+        )
         log.info("  Ready:        %d  (objects already available, will be copied next run)", c.get("ready", 0))
-        log.info("  Errors:       %d total (%d new this run, %d from prior runs)", total_errors, new_errors, total_errors - new_errors)
+        log.info(
+            "  Errors:       %d total (%d new this run, %d from prior runs)",
+            total_errors,
+            new_errors,
+            total_errors - new_errors,
+        )
         log.info("Re-run without --restore-only tomorrow to execute the copy phase.")
         return 1 if new_errors else 0
 
@@ -719,7 +760,7 @@ def main() -> int:
 
     done_count = 0
     error_count = 0
-    poll_batch = 500   # objects to poll per sweep
+    poll_batch = 500  # objects to poll per sweep
     copy_queue_size = args.workers * 4
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
@@ -755,6 +796,7 @@ def main() -> int:
 
                 newly_ready = 0
                 if restoring_rows:
+
                     def _check_one(row: Tuple[str, str]) -> Tuple[str, str, str]:
                         bucket, key = row
                         try:
@@ -771,7 +813,10 @@ def main() -> int:
 
                     log.info(
                         "Sweep %d: polled %d restoring objects — %d newly ready, %d still restoring",
-                        sweep, len(restoring_rows), newly_ready, len(restoring_rows) - newly_ready,
+                        sweep,
+                        len(restoring_rows),
+                        newly_ready,
+                        len(restoring_rows) - newly_ready,
                     )
 
                 # Dispatch ready objects to copy workers (respect queue cap)
@@ -788,9 +833,12 @@ def main() -> int:
                         dst_key = args.dest_prefix + key if args.dest_prefix else key
                         fut = executor.submit(
                             _do_copy,
-                            src_session, dst_session,
-                            bucket, key,
-                            args.dest_bucket, dst_key,
+                            src_session,
+                            dst_session,
+                            bucket,
+                            key,
+                            args.dest_bucket,
+                            dst_key,
                             size,
                             args.storage_class,
                             args.multipart_threshold,
@@ -801,11 +849,22 @@ def main() -> int:
                         dispatched += 1
 
                 if dispatched:
-                    log.info("Sweep %d: dispatched %d objects to copy workers (%d in-flight)", sweep, dispatched, len(in_flight))
+                    log.info(
+                        "Sweep %d: dispatched %d objects to copy workers (%d in-flight)",
+                        sweep,
+                        dispatched,
+                        len(in_flight),
+                    )
 
                 # Check termination condition
                 c = _state_counts(conn)
-                remaining = c.get("pending", 0) + c.get("restoring", 0) + c.get("ready", 0) + c.get("copying", 0) + len(in_flight)
+                remaining = (
+                    c.get("pending", 0)
+                    + c.get("restoring", 0)
+                    + c.get("ready", 0)
+                    + c.get("copying", 0)
+                    + len(in_flight)
+                )
                 if remaining == 0:
                     break
 
@@ -817,7 +876,9 @@ def main() -> int:
                     if restoring_left:
                         log.info(
                             "Sweep %d: %d restoring, nothing in-flight — sleeping %ds before next poll...",
-                            sweep, restoring_left, args.poll_interval,
+                            sweep,
+                            restoring_left,
+                            args.poll_interval,
                         )
                         try:
                             time.sleep(args.poll_interval)

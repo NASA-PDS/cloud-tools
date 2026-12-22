@@ -100,7 +100,7 @@ def split_source_key(key: str) -> Tuple[str, str]:
     """
     if not key.startswith(SOURCE_ROOT):
         raise MigrationPlanError(f"Key is not under {SOURCE_ROOT}: {key}")
-    rest = key[len(SOURCE_ROOT):]
+    rest = key[len(SOURCE_ROOT) :]
     top, sep, rel = rest.partition("/")
     if not sep:
         return "", rest

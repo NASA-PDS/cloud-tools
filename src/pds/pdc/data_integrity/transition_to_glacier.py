@@ -139,7 +139,7 @@ def main() -> int:
         size = obj.get("Size", 0)
 
         if size > _COPY_OBJECT_MAX_BYTES:
-            size_gib = size / (1024 ** 3)
+            size_gib = size / (1024**3)
             print(
                 f"  SKIP (too large for single copy — {size_gib:.1f} GiB): {key}",
                 file=sys.stderr,

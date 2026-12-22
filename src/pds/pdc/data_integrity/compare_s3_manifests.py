@@ -442,8 +442,7 @@ def main() -> int:
                     size_hit = None
                     if size_val and filename:
                         cur = db.execute(
-                            "SELECT cnt, new_bucket, new_key FROM new_sizes"
-                            " WHERE filename=? AND size=?",
+                            "SELECT cnt, new_bucket, new_key FROM new_sizes" " WHERE filename=? AND size=?",
                             (filename, size_val),
                         )
                         size_hit = cur.fetchone()
@@ -521,8 +520,7 @@ def main() -> int:
                         size_hit = None
                         if size_val and filename:
                             cur = db.execute(
-                                "SELECT cnt, new_bucket, new_key FROM new_sizes"
-                                " WHERE filename=? AND size=?",
+                                "SELECT cnt, new_bucket, new_key FROM new_sizes" " WHERE filename=? AND size=?",
                                 (filename, size_val),
                             )
                             size_hit = cur.fetchone()
