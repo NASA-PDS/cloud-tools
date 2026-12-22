@@ -57,15 +57,16 @@ import json
 import logging
 import sys
 import time
+from typing import Any
 from typing import Dict
 from typing import List
 from typing import Optional
+from typing import Sequence
 from typing import TextIO
 from typing import Tuple
 
 import boto3
 from botocore.exceptions import ClientError
-
 from pds.pdc.migration.errors import MigrationPlanError
 from pds.pdc.migration.errors import MigrationStateError
 from pds.pdc.migration.execute_prefix_migration import bind_state_to_bucket
@@ -170,7 +171,7 @@ def delete_resumably(session: boto3.Session, bucket: str, keys: List[str]) -> Li
     return resumable(lambda: delete_keys(s3_client(session), bucket, keys))
 
 
-def _record(writer: csv.writer, fh: TextIO, rows: List[Tuple[str, str, str, int, str]]) -> None:
+def _record(writer: Any, fh: TextIO, rows: List[Tuple[str, str, str, int, str]]) -> None:
     """Write the deletion record for *rows* and flush it to disk before anything is deleted."""
     writer.writerows(rows)
     fh.flush()
@@ -180,7 +181,7 @@ def _unchanged_sources(
     session: boto3.Session,
     bucket: str,
     pool: concurrent.futures.Executor,
-    rows: List[tuple],
+    rows: Sequence[tuple],
     db: ExecDb,
     copies: bool,
 ) -> List[tuple]:
@@ -205,7 +206,9 @@ def _unchanged_sources(
         db.set_removal_states([(REMOVED, None, key) for key in gone])
         db.set_removal_states([("skipped", note, key) for key, note in changed])
     if changed:
-        log.warning("%d sources changed since the plan and were NOT deleted, for example %s", len(changed), changed[0][0])
+        log.warning(
+            "%d sources changed since the plan and were NOT deleted, for example %s", len(changed), changed[0][0]
+        )
     return keep
 
 
@@ -213,7 +216,7 @@ def delete_copied_sources(
     session: boto3.Session,
     bucket: str,
     db: ExecDb,
-    writer: csv.writer,
+    writer: Any,
     fh: TextIO,
     workers: int,
     limit: Optional[int] = None,
@@ -253,7 +256,7 @@ def delete_duplicates(
     session: boto3.Session,
     bucket: str,
     db: ExecDb,
-    writer: csv.writer,
+    writer: Any,
     fh: TextIO,
     workers: int,
     limit: Optional[int] = None,
@@ -317,7 +320,7 @@ def delete_junk(
     session: boto3.Session,
     bucket: str,
     db: ExecDb,
-    writer: csv.writer,
+    writer: Any,
     fh: TextIO,
     limit: Optional[int] = None,
     workers: int = 16,
@@ -392,11 +395,17 @@ def summarize_plan(db: ExecDb) -> Dict[str, int]:
     unverified = sum(n for state, (n, _) in counts.items() if state not in (VERIFIED, SOURCE_DELETED))
     copies = db.copy_counts_by_deletability()
     removals = db.removal_counts()
-    log.info("Copies: %d verified and present at the destination, %d verified but not seen there",
-             copies["deletable"], copies["blocked"])
+    log.info(
+        "Copies: %d verified and present at the destination, %d verified but not seen there",
+        copies["deletable"],
+        copies["blocked"],
+    )
     log.info("Copies not verified yet: %d", unverified)
-    log.info("Duplicates (DROP) pending: %d   Junk pending: %d",
-             removals.get(("DROP", "pending"), 0), removals.get(("JUNK", "pending"), 0))
+    log.info(
+        "Duplicates (DROP) pending: %d   Junk pending: %d",
+        removals.get(("DROP", "pending"), 0),
+        removals.get(("JUNK", "pending"), 0),
+    )
     return {"unverified": unverified, "blocked": copies["blocked"], **copies}
 
 
@@ -448,7 +457,9 @@ def main() -> int:
             budget = None if budget is None else budget - dropped
             log.info("Deleting junk files")
             junk = delete_junk(session, args.bucket, db, writer, fh, budget, args.workers)
-        log.info("=== Deleted: %d copied sources, %d duplicates (%d skipped), %d junk ===", copied, dropped, skipped, junk)
+        log.info(
+            "=== Deleted: %d copied sources, %d duplicates (%d skipped), %d junk ===", copied, dropped, skipped, junk
+        )
         if skipped:
             log.warning("%d duplicates were NOT deleted because their kept copy could not be confirmed.", skipped)
     except MigrationPlanError as e:  # includes MigrationStoppedError and MigrationStateError

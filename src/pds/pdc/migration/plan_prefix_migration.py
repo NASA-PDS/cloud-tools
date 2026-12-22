@@ -85,6 +85,7 @@ from collections import defaultdict
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import fields
+from typing import Any
 from typing import Callable
 from typing import Dict
 from typing import Iterator
@@ -96,16 +97,9 @@ from typing import Tuple
 import boto3
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
-
 from pds.pdc.migration.errors import LabelUnreadError
 from pds.pdc.migration.errors import MigrationPlanError
 from pds.pdc.migration.errors import MigrationStateError
-from pds.pdc.migration.s3_common import AWS_ERRORS
-from pds.pdc.migration.s3_common import BATCH_SIZE
-from pds.pdc.migration.s3_common import etag_is_content_md5
-from pds.pdc.migration.s3_common import resumable
-from pds.pdc.migration.s3_common import run_batches
-from pds.pdc.migration.s3_common import s3_client
 from pds.pdc.migration.rules import classify_prefix
 from pds.pdc.migration.rules import destination_key
 from pds.pdc.migration.rules import garbage_key
@@ -116,6 +110,12 @@ from pds.pdc.migration.rules import SOURCE_ROOT
 from pds.pdc.migration.rules import split_source_key
 from pds.pdc.migration.rules import superseded_key
 from pds.pdc.migration.rules import versioned_key
+from pds.pdc.migration.s3_common import AWS_ERRORS
+from pds.pdc.migration.s3_common import BATCH_SIZE
+from pds.pdc.migration.s3_common import etag_is_content_md5
+from pds.pdc.migration.s3_common import resumable
+from pds.pdc.migration.s3_common import run_batches
+from pds.pdc.migration.s3_common import s3_client
 
 log = logging.getLogger(__name__)
 
@@ -607,9 +607,9 @@ class PlanDb:
         """Return the number of objects flagged by *flag* (``needs_head`` or ``check_etag``) not yet HEAD-ed."""
         column = self._head_flag(flag)
         with self._lock:
-            return self._conn.execute(
-                f"SELECT COUNT(*) FROM objects WHERE {column} = 1 AND head_done = 0"
-            ).fetchone()[0]
+            return self._conn.execute(f"SELECT COUNT(*) FROM objects WHERE {column} = 1 AND head_done = 0").fetchone()[
+                0
+            ]
 
     def next_head_batch(self, after_key: str, limit: int, flag: str = "needs_head") -> List[str]:
         """Return up to *limit* keys flagged by *flag* that still need a HEAD, in key order, after *after_key*."""
@@ -725,13 +725,13 @@ class PlanDb:
         """Return the XML objects directly in *directory* (which ends with ``/``)."""
         upper = directory[:-1] + "0"  # '0' sorts right after '/', so this bounds the keys under the directory
         rows = self._conn.execute("SELECT key FROM objects WHERE key >= ? AND key < ? ORDER BY key", (directory, upper))
-        return [k for (k,) in rows if "/" not in k[len(directory):] and k.lower().endswith(".xml")]
+        return [k for (k,) in rows if "/" not in k[len(directory) :] and k.lower().endswith(".xml")]
 
     def has_sibling_data_file(self, xml_key: str) -> bool:
         """Return True if a non-XML object with the same name stem sits beside *xml_key*."""
         stem = xml_key.rpartition(".")[0]
         rows = self._conn.execute("SELECT key FROM objects WHERE key >= ? AND key < ?", (stem + ".", stem + "/"))
-        return any(not k.lower().endswith(".xml") and "/" not in k[len(stem) + 1:] for (k,) in rows)
+        return any(not k.lower().endswith(".xml") and "/" not in k[len(stem) + 1 :] for (k,) in rows)
 
     def label_version(self, label_key: str) -> Optional[str]:
         """Return the stored ``version_id`` of a label, or None if unread or not found."""
@@ -842,7 +842,7 @@ def list_top_level(s3, bucket: str) -> Tuple[List[str], List[SourceObject]]:
         names: List[str] = []
         root_objects: List[SourceObject] = []
         for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=SOURCE_ROOT, Delimiter="/"):
-            names.extend(cp["Prefix"][len(SOURCE_ROOT):-1] for cp in page.get("CommonPrefixes", []))
+            names.extend(cp["Prefix"][len(SOURCE_ROOT) : -1] for cp in page.get("CommonPrefixes", []))
             root_objects.extend(_to_source_object(o) for o in page.get("Contents", []) if o["Key"] != SOURCE_ROOT)
         return names, root_objects
 
@@ -855,7 +855,9 @@ def is_listed(prefix: str, done: Set[str]) -> bool:
     return any("/".join(parts[:i]) + "/" in done for i in range(1, len(parts)))
 
 
-def expand_prefix(session: boto3.Session, bucket: str, prefix: str, depth: int, done: Set[str], db: PlanDb) -> List[str]:
+def expand_prefix(
+    session: boto3.Session, bucket: str, prefix: str, depth: int, done: Set[str], db: PlanDb
+) -> List[str]:
     """Split *prefix* into leaf sub-prefixes that can be listed in parallel.
 
     Directories are walked *depth* levels with a delimiter (cheap: S3 skips over the contents), objects found
@@ -895,7 +897,7 @@ def list_unit(session: boto3.Session, bucket: str, prefix: str, db: PlanDb) -> i
     return count
 
 
-def _run_all(pool: concurrent.futures.Executor, fn: Callable, items: List) -> Iterator[Tuple[object, object]]:
+def _run_all(pool: concurrent.futures.Executor, fn: Callable, items: List) -> Iterator[Tuple[Any, Any]]:
     """Yield ``(item, result)`` as work completes; on the first failure cancel the rest and stop cleanly."""
     futures = {pool.submit(fn, item): item for item in items}
     try:
@@ -906,9 +908,7 @@ def _run_all(pool: concurrent.futures.Executor, fn: Callable, items: List) -> It
             fut.cancel()
 
 
-def list_family(
-    session: boto3.Session, bucket: str, tops: List[str], db: PlanDb, workers: int, depth: int
-) -> None:
+def list_family(session: boto3.Session, bucket: str, tops: List[str], db: PlanDb, workers: int, depth: int) -> None:
     """List every prefix of a family in parallel, skipping what earlier runs already listed."""
     done = db.listed_units()
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -999,8 +999,9 @@ def head_flagged(session: boto3.Session, bucket: str, db: PlanDb, workers: int, 
             return key, e
         return (key, *extract_head(head), etag_is_content_md5(head))
 
-    run_batches(workers, lambda after, limit: db.next_head_batch(after, limit, flag), head_one, db.save_heads,
-                pending, "HEAD")
+    run_batches(
+        workers, lambda after, limit: db.next_head_batch(after, limit, flag), head_one, db.save_heads, pending, "HEAD"
+    )
 
 
 def fetch_versions(session: boto3.Session, bucket: str, db: PlanDb, workers: int) -> None:
@@ -1071,9 +1072,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="How a collision winner is chosen (default: mtime from s3cmd-attrs; prefix-number needs no HEADs)",
     )
     p.add_argument("--output", default="migration_plan.csv", help="Plan CSV to write (default: migration_plan.csv)")
-    p.add_argument("--review-output", default=None, help="CSV of objects held out for review (default: <output>_review.csv)")
+    p.add_argument(
+        "--review-output", default=None, help="CSV of objects held out for review (default: <output>_review.csv)"
+    )
     p.add_argument("--db", default=None, help="SQLite working state (default: <output>.db)")
-    p.add_argument("--split-depth", type=int, default=3, help="Directory levels split for parallel listing (default: 3)")
+    p.add_argument(
+        "--split-depth", type=int, default=3, help="Directory levels split for parallel listing (default: 3)"
+    )
     p.add_argument("--list-workers", type=int, default=16, help="Parallel listing threads (default: 16)")
     p.add_argument("--workers", type=int, default=64, help="Parallel HEAD threads (default: 64)")
     p.add_argument("--show-collisions", type=int, default=20, help="Example collision groups to print (default: 20)")
@@ -1225,12 +1230,18 @@ def main() -> int:
             db.insert_objects(root_objects)
 
         db.mark_check_etag()
-        head_flagged(session, args.bucket, db, args.workers, "check_etag", "whose ETag may show two objects are identical")
+        head_flagged(
+            session, args.bucket, db, args.workers, "check_etag", "whose ETag may show two objects are identical"
+        )
         if db.pending_head_count("check_etag"):
-            log.warning("Some objects could not be HEAD-ed; their ETags are not trusted, so they are kept, not dropped.")
+            log.warning(
+                "Some objects could not be HEAD-ed; their ETags are not trusted, so they are kept, not dropped."
+            )
         db.mark_needs_head()
         if args.winner_rule == WINNER_MTIME:
-            head_flagged(session, args.bucket, db, args.workers, "needs_head", "that share a destination key and need an mtime")
+            head_flagged(
+                session, args.bucket, db, args.workers, "needs_head", "that share a destination key and need an mtime"
+            )
             if db.pending_head_count("needs_head"):
                 log.warning("Some colliding objects could not be HEAD-ed; they are held out for review.")
         log.info("  Finding the labels of objects whose content differs")

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import concurrent.futures
+import functools
 import logging
 import threading
 import time
+from typing import Any
 from typing import Callable
 from typing import Iterator
 from typing import List
@@ -78,7 +80,7 @@ def list_object_pages(s3, bucket: str, prefix: str) -> Iterator[dict]:
         params = {"Bucket": bucket, "Prefix": prefix}
         if token:
             params["ContinuationToken"] = token
-        page = resumable(lambda p=params: s3.list_objects_v2(**p))
+        page = resumable(functools.partial(s3.list_objects_v2, **params))
         yield page
         if not page.get("IsTruncated"):
             return
@@ -90,7 +92,7 @@ def is_throttle(error: Exception) -> bool:
     return isinstance(error, ClientError) and error.response.get("Error", {}).get("Code") in THROTTLE_CODES
 
 
-def resumable(action: Callable[[], object]):
+def resumable(action: Callable[[], Any]) -> Any:
     """Run *action*, backing off on throttling and turning other network and credential failures into a clean stop.
 
     Raises:
@@ -147,7 +149,7 @@ def run_batches(
     workers: int,
     next_batch: Callable[[str, int], List[str]],
     work: Callable[[str], tuple],
-    save: Callable[[List[tuple]], None],
+    save: Callable[[Any], None],
     total: int,
     what: str,
 ) -> None:
@@ -189,7 +191,7 @@ def _run_pass(
     pool: concurrent.futures.ThreadPoolExecutor,
     next_batch: Callable[[str, int], List[str]],
     work: Callable[[str], tuple],
-    save: Callable[[List[tuple]], None],
+    save: Callable[[Any], None],
     total: int,
     what: str,
     done: int,
@@ -230,7 +232,7 @@ def _run_pass(
                     good.append(late)
         save(good)
         if outage is not None:
-            wait_for_recovery(lambda key=outage[0]: work(key), outage[1])
+            wait_for_recovery(functools.partial(work, outage[0]), outage[1])
             consecutive = 0
             failures -= batch_failures  # this batch's keys are read again below
             after = ""

@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import functools
 import hashlib
 import json
 import logging
@@ -63,7 +64,6 @@ from typing import Tuple
 import boto3
 from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
-
 from pds.pdc.migration.errors import MigrationPlanError
 from pds.pdc.migration.errors import MigrationStateError
 from pds.pdc.migration.errors import MigrationStoppedError
@@ -261,7 +261,9 @@ class ExecDb:
     def has_progress(self) -> bool:
         """Return True if any object has been copied (or tried) already."""
         with self._lock:
-            return self._conn.execute("SELECT 1 FROM copies WHERE state != ? LIMIT 1", (PENDING,)).fetchone() is not None
+            return (
+                self._conn.execute("SELECT 1 FROM copies WHERE state != ? LIMIT 1", (PENDING,)).fetchone() is not None
+            )
 
     def next_keys(self, state: str, after: str, limit: int) -> List[str]:
         """Return up to *limit* source keys in *state*, in key order, after *after*."""
@@ -290,8 +292,10 @@ class ExecDb:
     def set_verified(self, updates: List[Tuple[str, str]]) -> None:
         """Mark copies verified, recording the destination ETag that was verified, from ``(dst_etag, src_key)``."""
         with self._lock:
-            self._conn.executemany("UPDATE copies SET state = ?, error = NULL, dst_etag = ? WHERE src_key = ?",
-                                   [(VERIFIED, dst_etag, key) for dst_etag, key in updates])
+            self._conn.executemany(
+                "UPDATE copies SET state = ?, error = NULL, dst_etag = ? WHERE src_key = ?",
+                [(VERIFIED, dst_etag, key) for dst_etag, key in updates],
+            )
             self._conn.commit()
 
     def requeue_unrecorded_verifications(self) -> int:
@@ -554,7 +558,7 @@ def check_destinations_empty(session: boto3.Session, bucket: str, roots: Set[str
     occupied = [
         root
         for root in sorted(roots)
-        if resumable(lambda r=root: s3.list_objects_v2(Bucket=bucket, Prefix=r, MaxKeys=1).get("KeyCount", 0))
+        if resumable(functools.partial(s3.list_objects_v2, Bucket=bucket, Prefix=root, MaxKeys=1)).get("KeyCount", 0)
     ]
     if occupied:
         shown = ", ".join(occupied[:10])
@@ -639,7 +643,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--workers", type=int, default=64, help="Parallel request threads (default: 64)")
     p.add_argument("--state", default=None, help="SQLite state file (default: <plan>.exec.db)")
     p.add_argument("--retry-failed", action="store_true", help="Retry objects that failed on an earlier run")
-    p.add_argument("--allow-existing-destinations", action="store_true", help="Start although destinations hold objects")
+    p.add_argument(
+        "--allow-existing-destinations", action="store_true", help="Start although destinations hold objects"
+    )
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return p.parse_args(argv)
 
