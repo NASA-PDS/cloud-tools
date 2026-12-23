@@ -107,31 +107,31 @@ TMP_LOCAL=$(mktemp)
 TMP_REMOTE=$(mktemp)
 trap 'rm -f "$TMP_LOCAL" "$TMP_REMOTE"' EXIT
 
-# Keys present locally (relative to scratch dir)
-find "$SCRATCH_DIR" -type f \
-    | sed "s|${SCRATCH_DIR}/||" \
-    | sort > "$TMP_LOCAL"
+# "<key><TAB><size>" for every local file (key relative to scratch dir)
+find "$SCRATCH_DIR" -type f | while IFS= read -r f; do
+    printf '%s\t%s\n' "${f#"${SCRATCH_DIR}"/}" "$(wc -c < "$f" | tr -d ' ')"
+done | sort > "$TMP_LOCAL"
 
-# Keys present in destination bucket under the same prefix
+# "<key><TAB><size>" for every object in the destination bucket under the same prefix
 aws s3api list-objects-v2 \
     --bucket "$DST_BUCKET" \
     --profile "$DST_PROFILE" \
     --prefix "$REMOTE_PREFIX" \
-    --query 'Contents[].Key' \
+    --query 'Contents[].[Key,Size]' \
     --output text \
-    | tr '\t' '\n' \
-    | sed "s|${REMOTE_PREFIX}||" \
+    | sed "s|^${REMOTE_PREFIX}||" \
     | sort > "$TMP_REMOTE"
 
+# Any local file whose key is absent or whose size differs in the destination.
 missing=$(comm -23 "$TMP_LOCAL" "$TMP_REMOTE" | wc -l | tr -d ' ')
 
 if [ "$missing" -gt 0 ]; then
-    echo "ERROR: ${missing} local file(s) not found in destination:" >&2
+    echo "ERROR: ${missing} local file(s) missing from the destination or with a different size (key, size):" >&2
     comm -23 "$TMP_LOCAL" "$TMP_REMOTE" >&2
     exit 1
 fi
 
-echo "    Verified: all ${downloaded} files present in destination."
+echo "    Verified: all ${downloaded} files present in destination with matching sizes."
 
 # ── cleanup ───────────────────────────────────────────────────────────────────
 if [ "$KEEP_SCRATCH" = false ]; then
