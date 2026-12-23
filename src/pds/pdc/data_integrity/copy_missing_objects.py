@@ -696,9 +696,10 @@ def main() -> int:
         _start_status_ticker(conn, db_lock, args.status_interval, stop_ticker)
         log.info("Status ticker started (every %ds). Use --status-interval 0 to disable.", args.status_interval)
 
-    pending = (
-        conn.execute("SELECT bucket, key FROM objects WHERE state='pending'").fetchall() if not args.copy_only else []
-    )
+    pending = []
+    if not args.copy_only:
+        with db_lock:
+            pending = conn.execute("SELECT bucket, key FROM objects WHERE state='pending'").fetchall()
     error_count_p1 = 0
     if pending:
         log.info("Phase 1: submitting restore requests for %d objects...", len(pending))
@@ -744,7 +745,8 @@ def main() -> int:
         )
 
     if args.restore_only:
-        c = _state_counts(conn)
+        with db_lock:
+            c = _state_counts(conn)
         new_errors = error_count_p1 if pending else 0
         total_errors = c.get("error", 0)
         log.info("--restore-only: exiting after restore submission.")
@@ -798,9 +800,10 @@ def main() -> int:
                 _drain_completed()
 
                 # Promote any restoring objects that are now available
-                restoring_rows = conn.execute(
-                    "SELECT bucket, key FROM objects WHERE state='restoring' LIMIT ?", (poll_batch,)
-                ).fetchall()
+                with db_lock:
+                    restoring_rows = conn.execute(
+                        "SELECT bucket, key FROM objects WHERE state='restoring' LIMIT ?", (poll_batch,)
+                    ).fetchall()
 
                 newly_ready = 0
                 if restoring_rows:
@@ -830,10 +833,11 @@ def main() -> int:
                 # Dispatch ready objects to copy workers (respect queue cap)
                 dispatched = 0
                 while len(in_flight) < copy_queue_size:
-                    rows = conn.execute(
-                        "SELECT bucket, key, size FROM objects WHERE state='ready' LIMIT ?",
-                        (copy_queue_size - len(in_flight),),
-                    ).fetchall()
+                    with db_lock:
+                        rows = conn.execute(
+                            "SELECT bucket, key, size FROM objects WHERE state='ready' LIMIT ?",
+                            (copy_queue_size - len(in_flight),),
+                        ).fetchall()
                     if not rows:
                         break
                     for bucket, key, size in rows:
@@ -865,7 +869,8 @@ def main() -> int:
                     )
 
                 # Check termination condition
-                c = _state_counts(conn)
+                with db_lock:
+                    c = _state_counts(conn)
                 remaining = (
                     c.get("pending", 0)
                     + c.get("restoring", 0)

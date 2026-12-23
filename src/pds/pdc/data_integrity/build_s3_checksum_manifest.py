@@ -44,6 +44,7 @@ from typing import Tuple
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import BotoCoreError
 from botocore.exceptions import ClientError
 
 
@@ -323,10 +324,13 @@ def process_object(session: boto3.Session, bucket: str, key: str, obj_size) -> L
                     checksum_type = "MD5"
                     checksum_value = md5
 
-    except ClientError as e:
+    except (ClientError, BotoCoreError) as e:
         # Record a row with blanks so the comparison script can flag it.
-        err_code = e.response.get("Error", {}).get("Code", "UNKNOWN")
-        print(f"  WARNING: ClientError for key={key}: {err_code}", file=sys.stderr)
+        if isinstance(e, ClientError):
+            err_code = e.response.get("Error", {}).get("Code", "UNKNOWN")
+        else:
+            err_code = type(e).__name__  # network-level failure with no S3 error code
+        print(f"  WARNING: {type(e).__name__} for key={key}: {err_code}", file=sys.stderr)
         size = obj_size
         etag = ""
         algo = ""
@@ -517,7 +521,9 @@ def main() -> int:
             file=sys.stderr,
         )
     finally:
-        resume_conn.commit()
+        # Keys not yet covered by a checkpoint (CSV flushed and fsynced) stay uncommitted, so a run that stops
+        # early re-processes them instead of skipping keys whose manifest rows may be lost.
+        resume_conn.rollback()
         resume_conn.close()
 
     return 1 if interrupted else 0
