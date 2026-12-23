@@ -192,6 +192,51 @@ def key_is_processed(conn: sqlite3.Connection, key: str) -> bool:
     return conn.execute("SELECT 1 FROM processed_keys WHERE key = ?", (key,)).fetchone() is not None
 
 
+class ManifestMismatchError(Exception):
+    """The existing manifest CSV cannot be resumed: wrong header, wrong bucket, or missing checkpointed rows."""
+
+
+def validate_manifest_for_resume(conn: sqlite3.Connection, csv_path: str, bucket: str, check_db_keys: bool) -> None:
+    """Check that an existing manifest CSV is safe to append to.
+
+    It must have the manifest header and contain only rows for *bucket*.  With *check_db_keys*, it must also
+    contain a row for every key the progress DB records as processed (checkpointed rows are durable in the CSV
+    before the DB commits their keys, so a missing one means the CSV was truncated or replaced).
+    """
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS csv_keys (key TEXT PRIMARY KEY)")
+    conn.execute("DELETE FROM csv_keys")
+    try:
+        with open(csv_path, "r", newline="", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            if next(reader, None) != CSV_HEADERS:
+                raise ManifestMismatchError(f"{csv_path} is missing or has an unexpected header row")
+            batch: List[Tuple[str, ...]] = []
+            for row in reader:
+                if len(row) != len(CSV_HEADERS):
+                    continue  # a torn final row from an interrupted write; its key is re-processed
+                if row[0] != bucket:
+                    raise ManifestMismatchError(f"{csv_path} has a row for bucket {row[0]!r}, not {bucket!r}")
+                batch.append((row[1],))
+                if len(batch) >= 100_000:
+                    conn.executemany("INSERT OR IGNORE INTO csv_keys VALUES (?)", batch)
+                    batch.clear()
+            if batch:
+                conn.executemany("INSERT OR IGNORE INTO csv_keys VALUES (?)", batch)
+        if check_db_keys:
+            lost = conn.execute(
+                "SELECT COUNT(*) FROM processed_keys WHERE key NOT IN (SELECT key FROM csv_keys)"
+            ).fetchone()[0]
+            if lost:
+                raise ManifestMismatchError(
+                    f"{csv_path} lacks rows for {lost:,} keys the progress DB records as processed; "
+                    "delete the .db file to start over or restore the manifest"
+                )
+    except FileNotFoundError:
+        raise ManifestMismatchError(f"{csv_path} does not exist")
+    finally:
+        conn.execute("DROP TABLE IF EXISTS csv_keys")
+
+
 def mark_key_processed(conn: sqlite3.Connection, key: str) -> None:
     """Insert a key into the progress DB without committing.
 
@@ -386,8 +431,21 @@ def main() -> int:
             "Continuing from DB — pass a fresh --output path to start over.",
             file=sys.stderr,
         )
+        try:
+            validate_manifest_for_resume(resume_conn, args.output, args.bucket, check_db_keys=True)
+        except ManifestMismatchError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            resume_conn.close()
+            return 1
         mode = "a"
         write_header = False
+    elif args.resume_from:
+        try:
+            validate_manifest_for_resume(resume_conn, args.resume_from, args.bucket, check_db_keys=False)
+        except ManifestMismatchError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            resume_conn.close()
+            return 1
 
     prefix_str = args.prefix or "(none)"
 
