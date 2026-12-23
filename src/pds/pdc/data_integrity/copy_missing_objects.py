@@ -281,14 +281,17 @@ def _state_counts(conn: sqlite3.Connection) -> Dict[str, int]:
     return {row[0]: row[1] for row in conn.execute("SELECT state, COUNT(*) FROM objects GROUP BY state")}
 
 
-def _start_status_ticker(conn: sqlite3.Connection, interval: int, stop_evt: threading.Event) -> threading.Thread:
-    """Start a daemon thread that logs state counts every *interval* seconds."""
+def _start_status_ticker(
+    conn: sqlite3.Connection, lock: threading.Lock, interval: int, stop_evt: threading.Event
+) -> threading.Thread:
+    """Start a daemon thread that logs state counts every *interval* seconds (reading under *lock*)."""
     prev_done: List[int] = [0]
     prev_time: List[float] = [time.monotonic()]
 
     def _tick():
         while not stop_evt.wait(interval):
-            c = _state_counts(conn)
+            with lock:
+                c = _state_counts(conn)
             now = time.monotonic()
             done = c.get("done", 0)
             elapsed = now - prev_time[0]
@@ -690,7 +693,7 @@ def main() -> int:
 
     stop_ticker = threading.Event()
     if args.status_interval > 0:
-        _start_status_ticker(conn, args.status_interval, stop_ticker)
+        _start_status_ticker(conn, db_lock, args.status_interval, stop_ticker)
         log.info("Status ticker started (every %ds). Use --status-interval 0 to disable.", args.status_interval)
 
     pending = (
@@ -926,7 +929,7 @@ def main() -> int:
         log.warning("Re-query errors: SELECT key, error FROM objects WHERE state='error';")
         log.warning("State DB: %s", args.state_db)
 
-    return 1 if final.get("error", 0) else 0
+    return 1 if final.get("error", 0) or interrupted else 0
 
 
 if __name__ == "__main__":

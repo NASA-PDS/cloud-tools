@@ -72,6 +72,7 @@ from pds.pdc.migration.errors import MigrationStateError
 from pds.pdc.migration.execute_prefix_migration import bind_state_to_bucket
 from pds.pdc.migration.execute_prefix_migration import ExecDb
 from pds.pdc.migration.execute_prefix_migration import file_sha256
+from pds.pdc.migration.execute_prefix_migration import PENDING
 from pds.pdc.migration.execute_prefix_migration import SOURCE_CHANGED
 from pds.pdc.migration.execute_prefix_migration import SOURCE_DELETED
 from pds.pdc.migration.execute_prefix_migration import VERIFIED
@@ -84,6 +85,9 @@ log = logging.getLogger(__name__)
 
 # DeleteObjects accepts at most 1000 keys per request.
 DELETE_BATCH = 1000
+
+# Reasons a duplicate cannot be deleted yet but may be later, once its kept copy is verified.
+_TRANSIENT_SKIPS = ("kept_copy_not_verified", "kept_copy_not_at_destination")
 
 REMOVED = "removed"
 
@@ -303,7 +307,15 @@ def delete_duplicates(
             after = rows[-1][0]
             results = list(pool.map(checked, rows))
             good = [(r, dst) for r, dst, _ in results if dst]
-            db.set_removal_states([("skipped", note, r[0]) for r, dst, note in results if not dst])
+            # A kept copy that is not verified yet may be verified later, so such a row stays pending (with the
+            # reason as its note) and a later run reconsiders it; any other reason is final.
+            db.set_removal_states(
+                [
+                    (PENDING if note in _TRANSIENT_SKIPS else "skipped", note, r[0])
+                    for r, dst, note in results
+                    if not dst
+                ]
+            )
             skipped += len(rows) - len(good)
             if not good:
                 continue
