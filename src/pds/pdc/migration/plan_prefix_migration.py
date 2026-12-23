@@ -319,8 +319,8 @@ def route_object(obj: SourceObject) -> Tuple[str, str]:
 def _rank(obj: SourceObject, rule: str, use_mtime: bool) -> tuple:
     """Sort key where the largest value is the winner."""
     if rule == WINNER_PREFIX:
-        return (obj.order, obj.mtime if obj.mtime is not None else -1, obj.last_modified)
-    return (obj.mtime if use_mtime else -1, obj.order, obj.last_modified)
+        return (obj.order, obj.mtime if obj.mtime is not None else -1, obj.key)
+    return (obj.mtime if use_mtime else -1, obj.order, obj.key)
 
 
 def _row(

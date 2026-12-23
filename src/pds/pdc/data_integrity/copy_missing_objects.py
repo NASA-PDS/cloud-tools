@@ -692,8 +692,9 @@ def main() -> int:
             )
 
     stop_ticker = threading.Event()
+    ticker: Optional[threading.Thread] = None
     if args.status_interval > 0:
-        _start_status_ticker(conn, db_lock, args.status_interval, stop_ticker)
+        ticker = _start_status_ticker(conn, db_lock, args.status_interval, stop_ticker)
         log.info("Status ticker started (every %ds). Use --status-interval 0 to disable.", args.status_interval)
 
     pending = []
@@ -917,11 +918,14 @@ def main() -> int:
                 log.error("Copy failed s3://%s/%s: %s", bucket, key, e)
 
     stop_ticker.set()
+    if ticker is not None:
+        ticker.join()
 
     # -----------------------------------------------------------------------
     # Summary
     # -----------------------------------------------------------------------
-    final = _state_counts(conn)
+    with db_lock:
+        final = _state_counts(conn)
     log.info("=== Copy Summary%s ===", " (interrupted)" if interrupted else "")
     log.info("Done:      %d", final.get("done", 0))
     log.info("Errors:    %d", final.get("error", 0))
