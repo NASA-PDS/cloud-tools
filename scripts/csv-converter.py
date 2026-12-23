@@ -23,6 +23,9 @@ HEADER = [
 ]
 
 
+DEFAULT_FIELDS = "Bucket,Key,Size,LastModifiedDate,ETag"
+
+
 def iter_input_files(patterns):
     """Yield every file matching any of the glob patterns."""
     for pattern in patterns:
@@ -40,7 +43,26 @@ def parse_args():
         help="Glob for raw S3 Inventory CSV.gz files (recursive; repeat for several globs).",
     )
     parser.add_argument("--output-file", required=True, help="Path of the normalized gzipped CSV to write.")
+    parser.add_argument(
+        "--fields",
+        default=DEFAULT_FIELDS,
+        help=(
+            "Comma-separated column names of the raw inventory files, in file order (the fileSchema of the "
+            f"inventory manifest.json). Must include Bucket, Key, Size and ETag. Default: {DEFAULT_FIELDS}"
+        ),
+    )
     return parser.parse_args()
+
+
+def field_positions(fields):
+    """Return the column index of bucket, key, size and etag from a comma-separated inventory schema."""
+    names = [f.strip().lower() for f in fields.split(",")]
+    positions = {}
+    for wanted, name in (("bucket", "bucket"), ("key", "key"), ("size", "size"), ("etag", "etag")):
+        if name not in names:
+            raise SystemExit(f"--fields must include {name!r}; got: {fields}")
+        positions[wanted] = names.index(name)
+    return positions
 
 
 def main():
@@ -52,6 +74,7 @@ def main():
 
     Path(os.path.dirname(args.output_file) or ".").mkdir(parents=True, exist_ok=True)
 
+    positions = field_positions(args.fields)
     rows_written = 0
 
     with gzip.open(args.output_file, "wt", newline="", encoding="utf-8") as out_f:
@@ -70,16 +93,11 @@ def main():
                     if row[0] == "Bucket" or row[0] == "bucket":
                         continue
 
-                    # We only need these source positions from the raw inventory row:
-                    # 0 = bucket
-                    # 1 = key
-                    # 2 = size
-                    # 4 = e_tag
                     try:
-                        bucket = row[0]
-                        key = row[1]
-                        size = row[2]
-                        etag = row[4]
+                        bucket = row[positions["bucket"]]
+                        key = row[positions["key"]]
+                        size = row[positions["size"]]
+                        etag = row[positions["etag"]]
                     except IndexError:
                         raise ValueError(f"Unexpected row shape in {input_file}: {row}")
 

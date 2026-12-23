@@ -356,6 +356,14 @@ def main() -> int:
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
 
+    if args.resume_from and os.path.abspath(args.resume_from) != os.path.abspath(args.output):
+        print(
+            f"ERROR: --resume-from ({args.resume_from}) must be the same file as --output ({args.output}); "
+            "otherwise the seeded keys are skipped but their rows are never written to the output.",
+            file=sys.stderr,
+        )
+        return 1
+
     db_path = args.output + ".db"
     resume_conn, existing_count = open_or_create_db(db_path)
     try:

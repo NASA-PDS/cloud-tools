@@ -49,6 +49,7 @@ from typing import Tuple
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from pds.pdc.migration.s3_common import etag_is_content_md5
 
 log = logging.getLogger(__name__)
 
@@ -179,10 +180,9 @@ def _destination_matches_source(session: boto3.Session, bucket: str, src_key: st
         return False
     if shared:
         return True
-    src_etag, dst_etag = src.get("ETag", "").strip('"'), dst.get("ETag", "").strip('"')
-    if "-" in src_etag or "-" in dst_etag:
+    if not (etag_is_content_md5(src) and etag_is_content_md5(dst)):
         return False
-    return src_etag == dst_etag
+    return src["ETag"].strip('"') == dst["ETag"].strip('"')
 
 
 def _delete_source(session: boto3.Session, bucket: str, src_key: str, dry_run: bool) -> None:

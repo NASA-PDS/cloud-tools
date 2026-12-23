@@ -83,6 +83,8 @@ _GLACIER_RESTORE_CLASSES = {"GLACIER", "DEEP_ARCHIVE"}
 _GLACIER_ALL_CLASSES = {"GLACIER", "DEEP_ARCHIVE", "GLACIER_IR"}
 _DEFAULT_MULTIPART_THRESHOLD = 500 * 1024 * 1024  # 500 MiB
 _DEFAULT_PART_SIZE = 256 * 1024 * 1024  # 256 MiB
+_MIN_PART_SIZE = 5 * 1024 * 1024  # S3 minimum for every part except the last
+_MAX_PART_SIZE = 5 * 1024 * 1024 * 1024  # S3 maximum part size
 _BOTO_CONFIG = Config(retries={"max_attempts": 10, "mode": "standard"})
 
 _thread_local = threading.local()
@@ -176,7 +178,10 @@ def parse_args() -> argparse.Namespace:
         default=60,
         help="Seconds between periodic status log lines (default: 60; 0 to disable)",
     )
-    return p.parse_args()
+    args = p.parse_args()
+    if not _MIN_PART_SIZE <= args.part_size <= _MAX_PART_SIZE:
+        p.error(f"--part-size must be between {_MIN_PART_SIZE} (5 MiB) and {_MAX_PART_SIZE} (5 GiB) bytes")
+    return args
 
 
 # ---------------------------------------------------------------------------

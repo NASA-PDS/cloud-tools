@@ -57,6 +57,15 @@ def test_multipart_objects_match_only_on_a_shared_checksum(s3):
     assert rcl._destination_matches_source(None, "b", "src", "dst") is False
 
 
+def test_an_sse_kms_etag_is_not_treated_as_a_content_hash(s3):
+    s3.objects.update({"src": head(), "dst": head()})
+    s3.objects["src"]["ServerSideEncryption"] = "aws:kms"
+    assert rcl._destination_matches_source(None, "b", "src", "dst") is False
+    s3.objects["src"].pop("ServerSideEncryption")
+    s3.objects["dst"]["SSECustomerAlgorithm"] = "AES256"
+    assert rcl._destination_matches_source(None, "b", "src", "dst") is False
+
+
 def test_sources_that_map_to_one_destination_are_all_left_in_place():
     candidates = [
         ("a/E1.2026-01-01-00.x.gz", "2026", "01", "01", "E1.2026-01-01-00.x.gz"),
