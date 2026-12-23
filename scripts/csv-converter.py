@@ -109,9 +109,12 @@ def main():
                             bucket,
                             key,
                             size,
-                            "etag",
-                            "etag",
-                            etag,
+                            # S3 Inventory does not say whether an ETag is a content hash (SSE-KMS and SSE-C
+                            # ETags are opaque), so it is not promoted to a checksum: only the etag column
+                            # is filled, and such rows never match on the checksum tier.
+                            "",
+                            "",
+                            "",
                             etag,
                         ]
                     )
