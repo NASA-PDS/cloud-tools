@@ -207,13 +207,20 @@ def _move_object(
     Without *overwrite* the copy is conditional (``If-None-Match: *``), so an object created at the destination
     after the caller's check is never replaced.
 
-    Returns True if the object was moved, False if the destination appeared first and nothing was changed.
+    The copy only succeeds if the source still has the ETag seen at the start, and the source is deleted only if
+    it still has that ETag after the copy.
+
+    Returns True if the object was moved, False if the destination appeared first or the source changed (the
+    source is then not deleted).
     """
     if dry_run:
         log.info("[DRY RUN] s3://%s/%s  ->  s3://%s/%s", bucket, src_key, bucket, dst_key)
         return True
 
     s3 = _s3_client(session)
+
+    # Pin the source version: the copy only succeeds if the source still has this ETag.
+    src_etag = s3.head_object(Bucket=bucket, Key=src_key)["ETag"]
 
     # Copy
     extra = {} if overwrite else {"IfNoneMatch": "*"}
@@ -222,6 +229,7 @@ def _move_object(
             Bucket=bucket,
             Key=dst_key,
             CopySource={"Bucket": bucket, "Key": src_key},
+            CopySourceIfMatch=src_etag,
             MetadataDirective="COPY",
             TaggingDirective="COPY",
             **extra,
@@ -232,7 +240,11 @@ def _move_object(
         raise
     log.debug("Copied  s3://%s/%s  ->  s3://%s/%s", bucket, src_key, bucket, dst_key)
 
-    # Delete source only after successful copy
+    # Delete the source only if it is still the object that was copied; a newer object written there
+    # meanwhile is left in place for the next run.
+    if s3.head_object(Bucket=bucket, Key=src_key)["ETag"] != src_etag:
+        log.warning("s3://%s/%s changed after it was copied; source not deleted", bucket, src_key)
+        return False
     s3.delete_object(Bucket=bucket, Key=src_key)
     log.debug("Deleted s3://%s/%s", bucket, src_key)
     return True
